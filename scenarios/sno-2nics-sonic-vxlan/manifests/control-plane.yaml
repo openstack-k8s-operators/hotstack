@@ -54,6 +54,29 @@ metadata:
   namespace: openstack
 type: Opaque
 ---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: l2vni-network-nodes
+  namespace: openstack
+type: Opaque
+stringData:
+  l2vni_network_nodes.yaml: |
+    # local_link_connection for the network node (the OVN chassis on the
+    # SNO node). The L2VNI trunk reconciliation in ironic-neutron-agent
+    # uses this mapping to populate the anchor port binding profile for
+    # the bmnet physical network.
+    # hostname must match the OVN chassis hostname; ovn-controller sets
+    # external-ids:hostname from the kubernetes node name (master-0).
+    network_nodes:
+      - hostname: master-0
+        trunks:
+          - physical_network: bmnet
+            local_link_information:
+              - switch_id: "22:57:f8:de:03:10"
+                switch_info: "leaf01"
+                port_id: "Ethernet4"
+---
 apiVersion: core.openstack.org/v1beta1
 kind: OpenStackControlPlane
 metadata:
@@ -239,6 +262,24 @@ spec:
                 type: LoadBalancer
         preserveJobs: false
       ironicNeutronAgent:
+        customServiceConfig: |
+          [l2vni]
+          l2vni_network_nodes_config = /etc/neutron/l2vni_network_nodes.yaml
+        extraMounts:
+        - name: l2vni-network-nodes
+          extraVol:
+          - extraVolType: l2vni-network-nodes
+            propagation:
+            - IronicNeutronAgent
+            volumes:
+            - name: l2vni-network-nodes
+              secret:
+                secretName: l2vni-network-nodes
+            mounts:
+            - name: l2vni-network-nodes
+              mountPath: /etc/neutron/l2vni_network_nodes.yaml
+              subPath: l2vni_network_nodes.yaml
+              readOnly: true
         replicas: 1
       preserveJobs: false
 
