@@ -33,6 +33,9 @@ stages:
       set -xe -o pipefail
       oc project openstack
 
+      # VLAN 101 models the L2 of the OCP 'ironic' NAD where the ironic
+      # conductor/API/inspector and dnsmasq live. The provisioning
+      # (vxlan) network is routed to it by ironic-prov-router with SNAT.
       oc rsh openstackclient openstack network show ironic-prov-vlan &>/dev/null || \
         oc rsh openstackclient \
          openstack network create ironic-prov-vlan \
@@ -64,7 +67,8 @@ stages:
       oc rsh openstackclient openstack network show provisioning &>/dev/null || \
         oc rsh openstackclient \
           openstack network create provisioning \
-            --disable-port-security
+            --disable-port-security \
+            --provider-network-type vxlan
 
   - name: Create subnet for ironic provisioning if needed
     shell: |
@@ -104,12 +108,14 @@ stages:
       set -xe -o pipefail
       oc project openstack
 
+      # Flat on bmnet bridges untagged to ospbr, i.e. the ctlplane L2
+      # (192.168.122.0/24). Floating IPs are then reachable from the
+      # tempest pod via the ctlplane network attachment.
       oc rsh openstackclient openstack network show public &>/dev/null || \
         oc rsh openstackclient openstack network create public \
           --external \
-          --provider-network-type vlan \
-          --provider-physical-network bmnet \
-          --provider-segment 100
+          --provider-network-type flat \
+          --provider-physical-network bmnet
 
   - name: Create subnet on public network if needed
     shell: |
@@ -119,10 +125,10 @@ stages:
       oc rsh openstackclient openstack subnet show public-subnet &>/dev/null || \
         oc rsh openstackclient openstack subnet create public-subnet \
           --network public \
-          --subnet-range 172.20.0.0/24 \
-          --allocation-pool start=172.20.0.100,end=172.20.0.200 \
+          --subnet-range 192.168.122.0/24 \
+          --allocation-pool start=192.168.122.100,end=192.168.122.200 \
           --dns-nameserver 192.168.32.254 \
-          --gateway 172.20.0.1
+          --gateway 192.168.122.1
 
   - name: Create private network if needed
     shell: |
@@ -130,7 +136,9 @@ stages:
       oc project openstack
 
       oc rsh openstackclient openstack network show private &>/dev/null || \
-        oc rsh openstackclient openstack network create private --share
+        oc rsh openstackclient \
+          openstack network create private --share \
+            --provider-network-type vxlan
 
   - name: Create subnet on private network if needed
     shell: |

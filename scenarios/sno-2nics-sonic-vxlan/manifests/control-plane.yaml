@@ -324,11 +324,24 @@ spec:
         report_interval = 300
 
         [ml2_type_vlan]
-        network_vlan_ranges = bmnet:100:105
+        network_vlan_ranges = bmnet:103:105
+
+        [ml2_type_vxlan]
+        vni_ranges = 1:65536
 
         [ml2]
         type_drivers = geneve,vxlan,vlan,flat,local
-        tenant_network_types = vlan,flat
+        # The tenant overlay type must be vxlan, not geneve: the L2VNI
+        # support in networking-generic-switch stable/2026.2 only
+        # configures VLAN/VNI on the switches when the top bound
+        # segment is vxlan. Geneve top segment support:
+        # https://review.opendev.org/c/openstack/networking-generic-switch/+/1018331
+        # geneve stays in type_drivers for the l2vni agent's
+        # auto-created anchor networks.
+        tenant_network_types = vlan,flat,vxlan
+
+        [baremetal_l2vni]
+        default_physical_network = bmnet
       databaseInstance: openstack
       extraMounts:
       - name: switchConf

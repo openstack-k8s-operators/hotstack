@@ -5,6 +5,8 @@ metadata:
   name: tempest-tests
   namespace: openstack
 spec:
+  networkAttachments:
+    - ctlplane
   privileged: true
   workflow:
     - stepName: ironic-scenario-testing
