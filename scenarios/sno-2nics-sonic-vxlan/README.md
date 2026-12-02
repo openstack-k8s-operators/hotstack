@@ -43,22 +43,29 @@ in the same way `networking-lab/devstack-sonic-vxlan` does for devstack
 - `eth1`: trunk interface with `ospbr` bridge
   - `ospbr`: bridge over eth1 with ctlplane IP (192.168.122.10/24)
   - VLAN 20/21/22: internal-api/storage/tenant
-  - VLAN 101: ironic (172.20.1.0/24) - Ironic provisioning network
-  - VLAN 100/103/104/105: public + tenant VLANs
+  - VLAN 101: ironic (172.20.1.0/24) - L2 of the `ironic` NAD where
+    the ironic conductor/API/inspector services and dnsmasq live
+  - VLAN 103/104/105: dynamic VLAN segments allocated for the vxlan
+    tenant networks (see below); `public` is flat (untagged) on the
+    ctlplane L2
 
-**The shared neutron VLAN networks (ironic-net, public-vlan100,
-tenant-vlan103/104/105) act as the physical wire between master-0's eth1
-trunk and leaf01's Ethernet4 trunk, with identical segmentation IDs on both
-trunks.** From there the SONiC fabric takes over: leaf01 maps each VLAN to
-a VNI, encapsulates, and forwards to leaf02, where NGS plugs the ironic
-node access ports into the tenant VLAN.
+**The shared neutron VLAN networks (ironic-net, tenant-vlan103/104/105)
+act as the physical wire between master-0's eth1 trunk and leaf01's
+Ethernet4 trunk, with identical segmentation IDs on both trunks.** From
+there the SONiC fabric takes over: leaf01 maps each dynamic VLAN to a
+VNI, encapsulates, and forwards to leaf02, where NGS plugs the ironic
+node access ports into the dynamic VLAN.
 
-**OVN Networks (bmnet physical network):**
-- VLAN 100: public (172.20.0.0/24) - external network for floating IPs
-- VLAN 101: ironic-prov-vlan (172.20.1.0/24) - where the ironic
+**Neutron networks (bmnet physical network):**
+- `ironic-prov-vlan` (VLAN 101, 172.20.1.0/24) - where the ironic
   conductor/API/inspector services live (via the `ironic` NAD)
-- VLAN 102: spare/parking
-- VLAN 103-105: tenant networks
+- `provisioning` and `private`: vxlan overlay networks; the
+  baremetal-l2vni driver allocates a dynamic VLAN segment on bmnet
+  (from network_vlan_ranges bmnet:103:105) for each when ironic ports
+  bind
+- `public`: flat on bmnet with a subnet on the ctlplane L2
+  (192.168.122.0/24) - external network for floating IPs, reachable
+  from the tempest pod's ctlplane network attachment
 
 **Ironic provisioning network:** a VXLAN network `provisioning`
 (172.20.100.0/24) routed to the ironic VLAN via `ironic-prov-router`
@@ -76,7 +83,12 @@ and is routed to the conductor on VLAN 101.
   networking-baremetal L2VNI support (RHOSO 19) creates VLANs and
   VNI-to-VLAN maps dynamically on both leaves as ports bind, and
   networking-generic-switch plugs the server-facing ports
-  (leaf02 Ethernet4/Ethernet8) into the tenant VLANs
+  (leaf02 Ethernet4/Ethernet8) into the dynamic VLANs
+- The `l2vni-network-nodes` secret (control plane manifest) maps the
+  master-0 OVN chassis trunk to leaf01 Ethernet4: the L2VNI trunk
+  reconciliation in ironic-neutron-agent creates an anchor port and
+  trunk for the chassis, and NGS adds Ethernet4 to the dynamic VLANs
+  via the trunk subports
 
 **Switch VM NIC -> SONiC port mapping (see the hotstack-sonic dib element):**
 - eth0: host management (192.168.32.13/.14, ansible user zuul)
@@ -99,8 +111,8 @@ and is routed to the conductor on VLAN 101.
 - the `baremetal-l2vni` mechanism driver creating VLAN/VNI mappings on the
   leaves dynamically
 - PXE/DHCP (cleaning + provisioning over the routed VXLAN provisioning
-  network) and instance traffic (tenant VLAN) crossing the leaf01<->leaf02
-  VXLAN tunnel
+  network) and instance traffic (tenant network) crossing the
+  leaf01<->leaf02 VXLAN tunnel
 - Tempest `test_server_basic_ops` with SSH via floating IP
 
 ## SONiC Switch Image Preparation
@@ -145,6 +157,10 @@ example via `06-test-operator.yml` with
   image built via
   [s2i-openstack-containers](https://github.com/openstack-k8s-operators/s2i-openstack-containers/pull/315)
   (`quay.io/rhn_gps_hjensas/openstack-ironic-neutron-agent:OSPRH-40612-4`).
+- **vxlan, not geneve**: the L2VNI support in networking-generic-switch
+  stable/2026.2 only configures the switches when the top bound segment
+  is vxlan. Geneve top segment support:
+  https://review.opendev.org/c/openstack/networking-generic-switch/+/1018331
 - **VXLAN MTU**: VXLAN adds ~50 bytes per frame on the leaf-leaf link. On
   clouds where Neutron enforces a maximum network MTU (e.g. 1442 on
   geneve-underlaid clouds), set `net_value_specs: {mtu: 1392}` in
