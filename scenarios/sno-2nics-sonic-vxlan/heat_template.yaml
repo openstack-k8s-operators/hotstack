@@ -149,12 +149,6 @@ resources:
       # mtu: 1392 for a 1442 cap). See the scenario README.
       value_specs: {get_param: net_value_specs}
 
-  public-vlan100:
-    type: OS::Neutron::Net
-    properties:
-      port_security_enabled: false
-      value_specs: {get_param: net_value_specs}
-
   tenant-vlan103:
     type: OS::Neutron::Net
     properties:
@@ -274,15 +268,6 @@ resources:
       enable_dhcp: false
       gateway_ip: null
 
-  public-vlan100-subnet:
-    type: OS::Neutron::Subnet
-    properties:
-      network: {get_resource: public-vlan100}
-      ip_version: 4
-      cidr: 172.20.0.0/24
-      gateway_ip: 172.20.0.1
-      enable_dhcp: false
-
   tenant-vlan103-subnet:
     type: OS::Neutron::Subnet
     properties:
@@ -356,12 +341,6 @@ resources:
     properties:
       router: {get_resource: router}
       subnet: {get_resource: ironic-subnet}
-
-  public-vlan100-router-interface:
-    type: OS::Neutron::RouterInterface
-    properties:
-      router: {get_resource: router}
-      subnet: {get_resource: public-vlan100-subnet}
 
   #
   # Instances
@@ -607,9 +586,6 @@ resources:
         - port: {get_resource: master0-ironic-subport}
           segmentation_id: 101
           segmentation_type: vlan
-        - port: {get_resource: master0-public-vlan100-subport}
-          segmentation_id: 100
-          segmentation_type: vlan
         - port: {get_resource: master0-tenant-vlan103-subport}
           segmentation_id: 103
           segmentation_type: vlan
@@ -627,14 +603,6 @@ resources:
       port_security_enabled: false
       fixed_ips:
         - ip_address: 172.20.1.10
-
-  master0-public-vlan100-subport:
-    type: OS::Neutron::Port
-    properties:
-      network: {get_resource: public-vlan100}
-      port_security_enabled: false
-      fixed_ips:
-        - ip_address: 172.20.0.10
 
   master0-tenant-vlan103-subport:
     type: OS::Neutron::Port
@@ -779,13 +747,6 @@ resources:
       port_security_enabled: false
       mac_address: "22:57:f8:de:03:04"
 
-  leaf01-trunk-public-vlan100-port:
-    type: OS::Neutron::Port
-    properties:
-      network: {get_resource: public-vlan100}
-      port_security_enabled: false
-      mac_address: "22:57:f8:de:03:05"
-
   leaf01-trunk-tenant-vlan103-port:
     type: OS::Neutron::Port
     properties:
@@ -816,10 +777,7 @@ resources:
         - port: {get_resource: leaf01-trunk-ironic-port}
           segmentation_id: 101
           segmentation_type: vlan
-        # Public / Tenant VLANs
-        - port: {get_resource: leaf01-trunk-public-vlan100-port}
-          segmentation_id: 100
-          segmentation_type: vlan
+        # Tenant VLANs (dynamic segment pool for the vxlan networks)
         - port: {get_resource: leaf01-trunk-tenant-vlan103-port}
           segmentation_id: 103
           segmentation_type: vlan

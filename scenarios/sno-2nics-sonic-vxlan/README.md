@@ -32,7 +32,7 @@ in the same way `networking-lab/devstack-sonic-vxlan` does for devstack
                         |                  |
                  SONiC mgmt .113    SONiC mgmt .114
                         |                  |
-  master-0 eth1 --(VLAN trunk 100,101,103-105)--> leaf01 Ethernet4
+  master-0 eth1 --(VLAN trunk 101,103-105)--> leaf01 Ethernet4
   leaf01 Ethernet0 ==== 10.1.1.0/30 ==== leaf02 Ethernet0
                         (VXLAN underlay, OSPF + BGP EVPN)
   leaf02 Ethernet4 --> ironic0    leaf02 Ethernet8 --> ironic1
