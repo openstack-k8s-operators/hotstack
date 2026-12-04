@@ -49,7 +49,7 @@ parameters:
     type: json
     default:
       image: vjunos-switch
-      config_image: vjunos-vmm-data
+      config_image: vjunos-vmm-data-switch
       flavor: hotstack.xlarge
 
 resources:

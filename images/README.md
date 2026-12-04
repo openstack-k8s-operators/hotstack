@@ -29,11 +29,14 @@ deployments. The tasks are executed using the `make` utility.
   nested KVM virtual machine with macvtap passthrough networking. Uses GNS3's
   custom OVMF firmware for UEFI boot. Built using diskimage-builder (DIB) with
   the `hotstack-nxos` element
-- **vjunos**: A CentOS 10 Stream image that runs Juniper vJunos-switch as a
-  nested KVM virtual machine with macvtap passthrough networking. The unmodified
-  vendor QCOW2 is launched by QEMU with a vmm-data USB config disk for initial
-  Junos configuration. Built using diskimage-builder (DIB) with the
-  `hotstack-vjunos` element
+- **vjunos**: The vanilla Juniper vJunos-switch vendor QCOW2, booted directly
+  by Nova (uploaded to Glance as `vjunos-switch`). Unlike the other switch
+  images there is no locally built switch-host image: wrapping vJunos in a
+  CentOS guest would mean double nested virtualization (Nova instance →
+  wrapper KVM → vJunos KVM), which is extremely slow and not practical for
+  lab use. Initial Junos configuration is applied per switch through a
+  vmm-data config disk built by the `vjunos_config_disk` target from a
+  scenario-local Junos configuration
 - **uefi-netboot**: A minimal 10MB raw disk image with a GPT partition table
   and an EFI System Partition containing `HotPxeChain.efi` as the default
   bootloader (`/EFI/BOOT/BOOTX64.EFI`). HotPxeChain is a custom UEFI
@@ -133,16 +136,12 @@ The following sections describe how to build images locally using the included M
   (default: `.nxos-build`).
 - `NXOS_QCOW2_IMAGE`: Path to the Cisco NXOS qcow2 image file (e.g.,
   `nexus9300v64.10.5.3.F.qcow2`). This is required when building the NXOS image.
-- `VJUNOS_IMAGE_NAME`: The name of the vJunos image file to be created (default:
-  `vjunos-switch-host.qcow2`).
-- `VJUNOS_IMAGE_FORMAT`: The desired format for the vJunos image (default: `qcow2`).
-  Set to `raw` to convert to raw format after building.
-- `VJUNOS_DIB_VENV`: Path to the Python virtual environment for diskimage-builder
-  (default: `~/vjunos-dib-venv`).
-- `VJUNOS_DIB_WORKDIR`: Working directory for DIB build artifacts and cache
-  (default: `.vjunos-build`).
-- `VJUNOS_QCOW2_IMAGE`: Path to the Juniper vJunos-switch qcow2 image file (e.g.,
-  `vJunos-switch-26.2R1.7.qcow2`). This is required when building the vJunos image.
+- `VJUNOS_VMM_DATA_IMAGE`: The name of the vJunos vmm-data config disk file to
+  be created (default: `vjunos-vmm-data.qcow2`).
+- `VJUNOS_VMM_DATA_CONF`: Path to the Junos configuration file to embed in the
+  config disk, typically a scenario-local file (e.g.,
+  `../scenarios/networking-lab/devstack-vjunos-vlan/vjunos-startup.conf`).
+  This is required when building the config disk.
 
 **Note**: Raw format is required for cloud backends using Ceph, as Ceph cannot
 directly use qcow2 images for VM disks.
@@ -212,19 +211,13 @@ directly use qcow2 images for VM disks.
     `NXOS_IMAGE_FORMAT` (in-place conversion if `raw`).
   - `nxos_clean`: Removes the NXOS image, virtual environment, and build
     artifacts.
-- `vjunos`: Builds the vJunos switch-host image using diskimage-builder (DIB).
-  Depends on `vjunos_verify_image`, `vjunos_dib_setup`, `vjunos_dib_build`, and
-  `vjunos_convert`. Not included in `all` or `clean` targets.
-  - `vjunos_verify_image`: Validates that `VJUNOS_QCOW2_IMAGE` is set and exists.
-  - `vjunos_dib_setup`: Creates a Python virtual environment and installs
-    diskimage-builder.
-  - `vjunos_dib_build`: Builds the vJunos image using DIB with the configuration
-    from `dib/vjunos-image.yaml` and the custom `hotstack-vjunos` element from
-    `dib/elements/`.
-  - `vjunos_convert`: Converts the image to the format specified by
-    `VJUNOS_IMAGE_FORMAT` (in-place conversion if `raw`).
-  - `vjunos_clean`: Removes the vJunos image, virtual environment, and build
-    artifacts.
+- `vjunos_config_disk`: Builds a vJunos vmm-data config disk image from the
+  Junos configuration file given by `VJUNOS_VMM_DATA_CONF` (required). The
+  disk is a small FAT filesystem labeled `vmm-data` containing
+  `vmm-config.tgz`; attached as a second block device, the vJunos VFP applies
+  the embedded configuration at first boot. Requires `mtools` and `qemu-img`.
+  Not included in `all` or `clean` targets.
+  - `vjunos_config_disk_clean`: Removes the vmm-data config disk image.
 
 ### MicroShift Image Variables
 
@@ -555,44 +548,53 @@ make clean
    configuration via cloud-init, including macvtap passthrough networking,
    NXOS interface mapping, and POAP bootstrap support.
 
-#### Building and uploading the vJunos image to glance
+#### Uploading the vJunos-switch image and building config disks
 
-1. Build the vJunos image (using diskimage-builder):
+Unlike the other switch images, vJunos does not use a locally built
+switch-host image: wrapping the vJunos VM in a CentOS guest would result in
+double nested virtualization (Nova instance → wrapper KVM → vJunos KVM),
+which is extremely slow and not practical for lab use. Instead the vanilla
+vendor qcow2 is booted directly by Nova, and initial configuration is applied
+through a vmm-data config disk attached as a second block device.
 
-   ```shell
-   make vjunos VJUNOS_QCOW2_IMAGE=/path/to/vJunos-switch-26.2R1.7.qcow2
-   ```
-
-   This will create a Python virtual environment, install diskimage-builder,
-   build the image using the configuration from `dib/vjunos-image.yaml`, and
-   keep it in qcow2 format (default).
-
-2. Upload the vJunos image to Glance:
+1. Upload the vanilla vendor vJunos-switch qcow2 to Glance with the SMBIOS
+   product string so libvirt identifies the VM as a virtual switch:
 
    ```shell
-   openstack image create hotstack-vjunos \
+   openstack image create vjunos-switch \
      --disk-format qcow2 \
-     --file vjunos-switch-host.qcow2 \
-     --property hw_firmware_type=uefi \
-     --property hw_machine_type=q35 \
-     --property hw_vif_model=e1000
+     --container-format bare \
+     --file vJunos-switch-26.2R1.7.qcow2 \
+     --property hw_system_product=VM-VEX \
+     --property hw_vif_model=virtio
    ```
 
-   **Note**: To convert to raw format (required for Ceph backends):
+2. Build a vmm-data config disk for each switch from the scenario's Junos
+   configuration file (see the scenario READMEs for the exact files and
+   image names used):
 
    ```shell
-   make vjunos \
-     VJUNOS_QCOW2_IMAGE=/path/to/vJunos-switch-26.2R1.7.qcow2 \
-     VJUNOS_IMAGE_FORMAT=raw
-
-   openstack image create hotstack-vjunos \
-     --disk-format raw \
-     --file vjunos-switch-host.qcow2 \
-     --property hw_firmware_type=uefi \
-     --property hw_machine_type=q35 \
-     --property hw_vif_model=e1000
+   make vjunos_config_disk \
+     VJUNOS_VMM_DATA_IMAGE=vjunos-vmm-data-switch.qcow2 \
+     VJUNOS_VMM_DATA_CONF=../scenarios/networking-lab/devstack-vjunos-vlan/vjunos-startup.conf
    ```
 
-3. See `dib/elements/hotstack-vjunos/README.rst` for details on runtime
-   configuration via cloud-init, including macvtap passthrough networking,
-   vJunos interface mapping, and vmm-data config disk injection.
+   The config disk is a small FAT image labeled `vmm-data` containing
+   `vmm-config.tgz` (built with mtools, no root required). At first boot the
+   vJunos VFP scans attached disks, extracts the archive, and applies the
+   embedded `config/juniper.conf`.
+
+3. Upload the config disk to Glance:
+
+   ```shell
+   openstack image create vjunos-vmm-data-switch \
+     --disk-format qcow2 \
+     --container-format bare \
+     --file vjunos-vmm-data-switch.qcow2
+   ```
+
+Each scenario uses its own per-switch config disk images (for example
+`vjunos-vmm-data-spine01` … `vjunos-vmm-data-leaf02` in the
+`devstack-vjunos-vxlan-netconf` scenario). After changing a scenario's Junos
+configuration, rebuild and re-upload the affected config disk and redeploy
+the stack.

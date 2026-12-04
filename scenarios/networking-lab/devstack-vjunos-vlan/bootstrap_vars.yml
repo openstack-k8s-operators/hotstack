@@ -36,7 +36,8 @@ stack_parameters:
     image: ubuntu-noble-server
     flavor: hotstack.large
   switch_params:
-    image: hotstack-vjunos
+    image: vjunos-switch
+    config_image: vjunos-vmm-data-switch
     flavor: hotstack.xlarge
   ironic_params:
     image: CentOS-Stream-GenericCloud-9
