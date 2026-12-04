@@ -37,7 +37,7 @@ stack_parameters:
     flavor: hotstack.large
   switch_params:
     image: vjunos-switch
-    config_image: vjunos-vmm-data
+    config_image: vjunos-vmm-data-switch
     flavor: hotstack.xlarge
   ironic_params:
     image: CentOS-Stream-GenericCloud-9

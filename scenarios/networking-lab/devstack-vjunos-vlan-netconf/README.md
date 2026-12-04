@@ -19,37 +19,27 @@ Management: `192.168.32.0/24` | VLANs: 103-105 | MTU: 1500
 
 ### vJunos-switch image
 
-Upload the vanilla vendor qcow2 to Glance with the SMBIOS product
-string so libvirt identifies the VM as a virtual switch:
-
-```bash
-openstack image create vjunos-switch \
-  --file vJunos-switch-*.qcow2 \
-  --disk-format qcow2 \
-  --container-format bare \
-  --property hw_system_product=VM-VEX \
-  --property hw_vif_model=virtio
-```
+Upload the vanilla vendor qcow2 to Glance as described in
+`images/README.md` (section "Uploading the vJunos-switch image and
+building config disks").
 
 ### vmm-data config disk
 
-Build and upload the config disk:
+Build and upload the config disk from the scenario-local Junos
+configuration (`vjunos-startup.conf`):
 
 ```bash
 cd images/
-make vjunos_config_disk
-openstack image create vjunos-vmm-data \
-  --file vjunos-vmm-data.qcow2 \
+make vjunos_config_disk \
+  VJUNOS_VMM_DATA_IMAGE=vjunos-vmm-data-switch.qcow2 \
+  VJUNOS_VMM_DATA_CONF=../scenarios/networking-lab/devstack-vjunos-vlan-netconf/vjunos-startup.conf
+openstack image create vjunos-vmm-data-switch \
+  --file vjunos-vmm-data-switch.qcow2 \
   --disk-format qcow2 \
   --container-format bare
 ```
 
-The config disk is built from `images/vjunos/vjunos-startup.conf`
-using mtools (no root/sudo required). To use a custom Junos config:
-
-```bash
-make vjunos_config_disk VJUNOS_VMM_DATA_CONF=/path/to/custom.conf
-```
+The config disk is built using mtools (no root/sudo required).
 
 ## Deployment
 
@@ -88,7 +78,7 @@ config disk at first boot. The config includes:
 - Access ports `ge-0/0/1` (ironic0) and `ge-0/0/2` (ironic1)
 
 To modify the switch configuration, edit
-`images/vjunos/vjunos-startup.conf`, rebuild the config disk with
+`vjunos-startup.conf`, rebuild the config disk with
 `make vjunos_config_disk`, re-upload to Glance, and redeploy.
 
 ## NGS Configuration

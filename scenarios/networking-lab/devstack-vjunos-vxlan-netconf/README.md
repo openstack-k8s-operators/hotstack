@@ -50,16 +50,8 @@ vmm-data config disk attached as a second block device. The vJunos VFP scans
 all attached disks for a FAT filesystem labeled `vmm-data` containing
 `vmm-config.tgz` and applies the embedded `config/juniper.conf` at first boot.
 
-### Glance Image Requirements
-
-The shared vJunos-switch image must have this property set:
-
-```bash
-openstack image set vjunos-switch --property hw_system_product=VM-VEX
-```
-
-This sets the SMBIOS system product in libvirt so the VM identifies as a
-virtual switch.
+The `vjunos-switch` image is prepared as described in `images/README.md`
+(section "Uploading the vJunos-switch image and building config disks").
 
 ## Building Config Disks
 

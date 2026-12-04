@@ -2,10 +2,10 @@
 heat_template_version: rocky
 
 description: >
-  Heat template for networking lab with single vJunos-switch (nested KVM)
-  using VLAN trunking and NETCONF. The vJunos switch is configured via a
-  static Junos config file injected through a vmm-data config disk at first
-  boot. Includes 1 switch, 1 devstack node, and 2 ironic nodes.
+  Heat template for networking lab with single vJunos-switch (direct boot)
+  using VLAN trunking and NETCONF. The vanilla vendor vJunos-switch qcow2 is
+  booted directly by Nova with a pre-built vmm-data config disk attached as a
+  second block device. Includes 1 switch, 1 devstack node, and 2 ironic nodes.
 
 parameters:
   dns_servers:
@@ -48,7 +48,8 @@ parameters:
   switch_params:
     type: json
     default:
-      image: hotstack-vjunos
+      image: vjunos-switch
+      config_image: vjunos-vmm-data-switch
       flavor: hotstack.xlarge
 
 resources:
@@ -240,13 +241,11 @@ resources:
                 template: |
                   # Host records
                   host-record=controller-0.stack.lab,$controller0
-                  host-record=switch-host.stack.lab,$switch_host
                   host-record=switch.stack.lab,$switch
                   host-record=devstack.stack.lab,$devstack
                 params:
                   $controller0: {get_attr: [controller-machine-port, fixed_ips, 0, ip_address]}
-                  $switch_host: {get_attr: [switch-machine-port, fixed_ips, 0, ip_address]}
-                  $switch: {get_attr: [switch-switch-mgmt-port, fixed_ips, 0, ip_address]}
+                  $switch: {get_attr: [switch-machine-port, fixed_ips, 0, ip_address]}
                   $devstack: {get_attr: [devstack-machine-port, fixed_ips, 0, ip_address]}
             owner: root:dnsmasq
           - path: /etc/resolv.conf
@@ -305,57 +304,15 @@ resources:
       user_data: {get_resource: controller-init}
 
   #
-  # vJunos-switch (nested KVM on CentOS 9 host)
+  # vJunos-switch (direct boot with vmm-data config disk)
   #
-  # NIC mapping:
-  #   eth0 = Host management (CentOS, NM-managed, DHCP)
-  #   eth1 = vJunos fxp0 (macvtap passthrough, management)
-  #   eth2 = vJunos ge-0/0/0 (macvtap, trunk port)
-  #   eth3 = vJunos ge-0/0/1 (macvtap, ironic0 access port)
-  #   eth4 = vJunos ge-0/0/2 (macvtap, ironic1 access port)
+  # NIC mapping (vJunos sees Nova NICs directly):
+  #   NIC 1 = vJunos fxp0 (management, DHCP on machine-net)
+  #   NIC 2 = vJunos ge-0/0/0 (trunk port to devstack)
+  #   NIC 3 = vJunos ge-0/0/1 (ironic0 access port)
+  #   NIC 4 = vJunos ge-0/0/2 (ironic1 access port)
   #
-  switch-init:
-    type: OS::Heat::CloudConfig
-    properties:
-      cloud_config:
-        hostname: switch-host
-        fqdn: switch-host.stack.lab
-        users:
-          - default
-          - name: zuul
-            gecos: "Zuul user"
-            sudo: ALL=(ALL) NOPASSWD:ALL
-            ssh_authorized_keys:
-              - {get_param: controller_ssh_pub_key}
-              - {get_param: dataplane_ssh_pub_key}
-        write_files:
-          - path: /etc/hotstack-vjunos/config
-            content: |
-              MGMT_INTERFACE=eth0
-              SWITCH_INTERFACE_START=eth1
-              SWITCH_INTERFACE_COUNT=4
-              VJUNOS_RAM=5120
-              VJUNOS_VCPUS=4
-              CONSOLE_PORT=8601
-            owner: root:root
-            permissions: '0644'
-          - path: /etc/hotstack-vjunos/juniper.conf
-            content: {get_file: vjunos-startup.conf}
-            owner: root:root
-            permissions: '0644'
-        runcmd:
-          - systemctl start vjunos.service
-
   switch-machine-port:
-    type: OS::Neutron::Port
-    properties:
-      network: {get_resource: machine-net}
-      port_security_enabled: false
-      mac_address: "22:57:f8:dd:01:01"
-      fixed_ips:
-        - ip_address: 192.168.32.11
-
-  switch-switch-mgmt-port:
     type: OS::Neutron::Port
     properties:
       network: {get_resource: machine-net}
@@ -425,17 +382,23 @@ resources:
     type: OS::Nova::Server
     depends_on: switch-trunk
     properties:
-      image: {get_param: [switch_params, image]}
       flavor: {get_param: [switch_params, flavor]}
-      config_drive: true
+      block_device_mapping_v2:
+        - boot_index: 0
+          device_type: disk
+          image_id: {get_param: [switch_params, image]}
+          volume_size: 35
+          delete_on_termination: true
+        - boot_index: -1
+          device_type: disk
+          image_id: {get_param: [switch_params, config_image]}
+          volume_size: 1
+          delete_on_termination: true
       networks:
         - port: {get_resource: switch-machine-port}
-        - port: {get_resource: switch-switch-mgmt-port}
         - port: {get_attr: [switch-trunk, port_id]}
         - port: {get_resource: switch-ironic0-br-port}
         - port: {get_resource: switch-ironic1-br-port}
-      user_data_format: RAW
-      user_data: {get_resource: switch-init}
 
   #
   # Devstack Instance
@@ -677,7 +640,7 @@ outputs:
               physical_network: public
               local_link_connection:
                 switch_info: switch.stack.lab
-                switch_id: "22:57:f8:dd:01:10"
+                switch_id: {get_attr: [switch-machine-port, mac_address]}
                 port_id: "ge-0/0/1"
         - name: ironic1
           driver: redfish
@@ -704,7 +667,7 @@ outputs:
               physical_network: public
               local_link_connection:
                 switch_info: switch.stack.lab
-                switch_id: "22:57:f8:dd:01:10"
+                switch_id: {get_attr: [switch-machine-port, mac_address]}
                 port_id: "ge-0/0/2"
 
   ansible_inventory:
@@ -733,7 +696,7 @@ outputs:
         hosts:
           switch:
             ansible_host: {get_attr: [switch-machine-port, fixed_ips, 0, ip_address]}
-            ansible_user: zuul
+            ansible_user: jnpr
             ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
             ansible_ssh_private_key_file: '~/.ssh/id_rsa'
       devstack_nodes:
