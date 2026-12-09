@@ -8,8 +8,9 @@ SERVICE_PASSWORD=$ADMIN_PASSWORD
 # Service timeouts
 SERVICE_TIMEOUT=120
 
-# MTU - use standard 1500 on the physical network
-PUBLIC_BRIDGE_MTU=1500
+# MTU - running inside an encapsulated environment, restrict to 1442 on the
+# physical network so VXLAN tenant networks get 1442 - 50 = 1392 effective MTU.
+PUBLIC_BRIDGE_MTU=1442
 
 # Networking
 HOST_IP=192.168.32.20
@@ -106,7 +107,7 @@ enable_service etcd3
 GENERIC_SWITCH_USER_MAX_SESSIONS=1
 
 # Enable networking-generic-switch plugin
-enable_plugin networking-generic-switch https://opendev.org/openstack/networking-generic-switch refs/changes/88/1019488/1
+enable_plugin networking-generic-switch https://opendev.org/openstack/networking-generic-switch refs/changes/88/1019488/5
 
 # Enable networking-baremetal plugin
 enable_plugin networking-baremetal https://opendev.org/openstack/networking-baremetal
@@ -124,7 +125,7 @@ power_state_change_timeout = 90
 
 [[post-config|$NEUTRON_CONF]]
 [DEFAULT]
-global_physnet_mtu = 1500
+global_physnet_mtu = 1442
 
 [ovn]
 disable_ovn_dhcp_for_baremetal_ports = true
@@ -151,6 +152,7 @@ l2vni_network_nodes_config = /etc/neutron/l2vni_network_nodes.yaml
 
 [[post-config|/etc/neutron/plugins/ml2/ml2_conf_genericswitch.ini]]
 [genericswitch:leaf01]
+ngs_ssh_reuse_connection = True
 device_type = netconf_juniper
 host = leaf01.stack.lab
 port = 830
@@ -163,6 +165,7 @@ ngs_trunk_ports = ge-0/0/2
 ngs_max_connections = 1
 
 [genericswitch:leaf02]
+ngs_ssh_reuse_connection = True
 device_type = netconf_juniper
 host = leaf02.stack.lab
 port = 830
