@@ -51,13 +51,13 @@
           ocp_worker_params:
             image: ipxe-rescue-uefi
           compute_params:
-            image: cs9stream-genericcloud
+            image: cloud-centos-10-stream-1796808673
           networker_params:
-            image: cs9stream-genericcloud
+            image: cloud-centos-10-stream-1796808673
           bmh_params:
-            image: cs9stream-genericcloud
+            image: cloud-centos-10-stream-1796808673
           ironic_params:
-            image: cs9stream-genericcloud
+            image: cloud-centos-10-stream-1796808673
             # vpu: 2 ram 4GB disk: 40GB
             flavor: ci.m1.medium
       hotstack_enable_nova_console_poller: true

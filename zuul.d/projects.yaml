@@ -7,11 +7,11 @@
         - devsetup-hotstack-os
         - vexxhost-hotstack-ipxe-image
         - vexxhost-hotstack-controller-image
+        - vexxhost-hotstack-3-nodes
         # - vexxhost-hotstack-blank-image
     github-experimental-trigger:
       jobs:
         - vexxhost-hotstack-sno-2-bm
-        - vexxhost-hotstack-3-nodes
         - vexxhost-hotstack-3-nodes-update
         - vexxhost-hotstack-3-nodes-gitops
         - vexxhost-hotstack-multi-nodeset
