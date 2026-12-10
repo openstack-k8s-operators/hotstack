@@ -1,6 +1,16 @@
 ---
 extends: default
 
+# fullsend scaffold: files under .fullsend/ and the fullsend workflow files
+# are generated and managed by fullsend (their headers say "Do not edit this
+# file directly") and are regenerated on every fullsend upgrade, so lint
+# findings cannot be fixed in place.
+ignore: |
+  .fullsend/
+  .github/workflows/fullsend.yaml
+  .github/workflows/fullsend-fork-pr.yaml
+  .github/workflows/prioritize.yml
+
 rules:
   indentation:
     spaces: 2
