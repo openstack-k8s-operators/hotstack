@@ -250,7 +250,7 @@ resources:
             owner: root:dnsmasq
           - path: /etc/resolv.conf
             content: |
-              nameserver: 127.0.0.1
+              nameserver 127.0.0.1
             owner: root:root
           - path: /etc/NetworkManager/conf.d/98-rc-manager.conf
             content: |
