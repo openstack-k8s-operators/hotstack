@@ -1,0 +1,31 @@
+# Overlay harness for the fullsend review agent on
+# openstack-k8s-operators/hotstack (per-repo install).
+#
+# Purpose: short-format finding comments (hjensas feedback, hotstack#533):
+#   1. one-sentence description of the issue first (the heading)
+#   2. extended explanation under "Details:"
+#   3. remediation is "do this" only, no rationale
+#
+# Mechanism (fullsend docs/guides/user/customizing-with-skills.md):
+# full-file per-file overrides on the upstream pr-review skill. Only
+# SKILL.md and meta-prompt.md are replaced; every other pr-review file
+# (sub-agents, scripts, schema) and every other review skill keeps
+# inheriting upstream updates through the pinned base: harness.
+#
+# Trade-off (accepted): these two files no longer inherit upstream edits.
+# Re-generate them with
+#   gen-review-format-overrides.py --ref <new-agents-ref> --out review-format/
+# (the generator fails loudly on upstream anchor drift), re-hash, and
+# re-pin the base: URL with `fullsend agent update review`.
+#
+# Install as .fullsend/review.yaml in the target repo. Override file paths
+# are relative to the .fullsend directory. The generator script itself
+# lives in hardprov-tooling, not in the repo.
+base: https://raw.githubusercontent.com/fullsend-ai/agents/0dd8e37b7d97dad1fb011c045fcbddfbe063f36d/harness/review.yaml#sha256=405a48105487313c0801282fe90d88a5c814821b79f8bd07ca8f1cf4accbf8b7
+
+skills:
+  # skills/pr-review names the base harness's skill — no local copy of the
+  # skill is needed; the file overrides below apply to the base's copy.
+  - skills/pr-review:
+      SKILL.md: review-format/pr-review-SKILL.md
+      meta-prompt.md: review-format/pr-review-meta-prompt.md
