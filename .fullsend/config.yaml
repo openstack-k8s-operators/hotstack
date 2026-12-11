@@ -6,6 +6,19 @@ tracker:
             repos:
                 - fullsend-ai/fullsend
                 - fullsend-ai/agents
+agents:
+    - name: review
+      source: review.yaml
+allowed_remote_resources:
+    - https://github.com/fullsend-ai/agents/
+    - https://raw.githubusercontent.com/fullsend-ai/agents/
+status_notifications:
+    comment:
+        start: disabled
+        completion: on_failure
+    reaction:
+        start: enabled
+        completion: enabled
 inference:
     project: it-gcp-adlc-user-telco
     wif_provider: projects/32792614780/locations/global/workloadIdentityPools/fullsend-inference/providers/gh-openstack-k8s-operators-hotst
