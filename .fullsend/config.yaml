@@ -9,6 +9,21 @@ tracker:
 agents:
     - name: review
       source: review.yaml
+    - name: retro
+      trigger: |-
+        event.transition.kind == "comment_added"
+
+          && has(event.transition.comment.command)
+          && event.transition.comment.command == "/fs-retro"
+          && event.actor.kind == "human"
+    - name: triage
+      trigger: |-
+        event.entity.kind == "work_item"
+
+          && event.transition.kind == "comment_added"
+          && has(event.transition.comment.command)
+          && event.transition.comment.command == "/fs-triage"
+          && event.actor.kind == "human"
 allowed_remote_resources:
     - https://github.com/fullsend-ai/agents/
     - https://raw.githubusercontent.com/fullsend-ai/agents/
