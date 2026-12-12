@@ -145,7 +145,7 @@ ngs_verify_ssl = False
 ngs_restconf_content_type = application/yang.data+json
 ngs_mac_address = 22:57:f8:dd:01:10
 ngs_physical_networks = public
-ngs_trunk_ports = eth1/1
 ngs_max_connections = 1
 ngs_disable_inactive_ports = true
-ngs_port_default_vlan = 4000
+# NXOS reserves 3968-4095
+ngs_port_default_vlan = 3000
