@@ -106,7 +106,7 @@ enable_service etcd3
 GENERIC_SWITCH_USER_MAX_SESSIONS=1
 
 # Enable networking-generic-switch plugin
-enable_plugin networking-generic-switch https://opendev.org/openstack/networking-generic-switch refs/changes/90/993090/2
+enable_plugin networking-generic-switch https://opendev.org/openstack/networking-generic-switch
 
 # Enable networking-baremetal plugin
 enable_plugin networking-baremetal https://opendev.org/openstack/networking-baremetal
@@ -147,3 +147,5 @@ ngs_mac_address = 22:57:f8:dd:01:10
 ngs_physical_networks = public
 ngs_trunk_ports = eth1/1
 ngs_max_connections = 1
+ngs_disable_inactive_ports = true
+ngs_port_default_vlan = 4000
