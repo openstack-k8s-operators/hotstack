@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+"""
+SR Linux Container Startup Script
+
+Manages the lifecycle of a Nokia SR Linux containerized switch on the
+switch host: network namespace setup, moving host interfaces into the
+SR Linux network namespace, chassis topology file generation, container
+startup and first-boot startup configuration.
+
+SR Linux requires all dataplane interfaces to be present in the
+container network namespace before the sr_linux process starts (no
+hotplug support). This script therefore creates a named network
+namespace ("srl"), moves the switch data interfaces into it, and starts
+the container with --network=ns:/run/netns/srl so the switch sees them
+at boot:
+
+  Host eth1 -> Namespace eth0 = SR Linux mgmt0
+  Host eth2 -> Namespace eth1 = SR Linux ethernet-1/1
+  Host eth3 -> Namespace eth2 = SR Linux ethernet-1/2
+  Host eth4 -> Namespace eth3 = SR Linux ethernet-1/3
+
+The startup configuration is applied as a CLI overlay on top of the
+factory configuration and committed with "commit save" so it persists
+in /etc/opt/srlinux/config.json across reboots.
+
+Note that SR Linux moves the management interface into its own internal
+network namespace (srbase-mgmt), and interfaces assigned to a
+network-instance into per-instance namespaces. If the container dies
+abruptly, those namespaces are destroyed and the interfaces inside are
+lost. The host script therefore tears down the switch gracefully on
+failures, and recreates lost switch NICs via a virtio PCI rescan on the
+next start.
+
+Designed to be invoked by systemd on boot (srlinux.service): without
+arguments to start the switch, or with --stop to stop the container and
+return the interfaces to the host.
+"""
+
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+from typing import Optional, Tuple
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stderr)
+LOG = logging.getLogger(__name__)
+
+# Configuration paths
+CONFIG_FILE = "/etc/hotstack-srlinux/config"
+STARTUP_CONFIG_FILE = "/etc/hotstack-srlinux/startup-config"
+DEFAULT_STARTUP_CONFIG = "/usr/share/hotstack-srlinux/default-startup.cli"
+BASE_DIR = "/var/lib/srlinux"
+IMAGE_REF_FILE = f"{BASE_DIR}/srlinux-image-ref.txt"
+TOPOLOGY_FILE = f"{BASE_DIR}/topology.yml"
+CONFIG_DIR = f"{BASE_DIR}/config"
+APPLIED_STARTUP_CONFIG = f"{BASE_DIR}/startup-config"
+
+# Linux network namespace and container names
+NETNS_NAME = "srl"
+NETNS_PATH = f"/run/netns/{NETNS_NAME}"
+CONTAINER_NAME = "srl"
+
+# Time to wait for SR Linux to boot
+READY_TIMEOUT = 300
+READY_POLL_INTERVAL = 2
+
+# Commands used inside the container
+SR_CLI = "/opt/srlinux/bin/sr_cli"
+READY_FOR_CONFIG_FILE = (
+    "/etc/opt/srlinux/devices/app_ephemeral.mgmt_server.ready_for_config"
+)
+OC_FEATURE_CMD = "info from state system features | grep openconfig"
+
+# Lines matching this prefix require the OpenConfig feature on the
+# platform; they are dropped from the startup config when it is absent.
+OC_CONFIG_PREFIX = "set / system management openconfig"
+
+# SR Linux hardware profile (chassis, cpm card, card, mda) numbers per
+# node type, matching the fixed 7220 IXR / 7215 IXS platforms.
+SRL_TOPOLOGIES = {
+    "ixr-d1": (64, 175, 175, 196),
+    "ixr-d2": (65, 176, 176, 195),
+    "ixr-d3": (66, 177, 177, 194),
+    "ixr-d2l": (72, 187, 187, 208),
+    "ixr-d3l": (73, 188, 188, 202),
+    "ixr-d4": (78, 189, 189, 210),
+    "ixr-d5": (71, 190, 190, 201),
+    "ixs-a1": (80, 196, 196, 8),
+}
+DEFAULT_SRL_TYPE = "ixr-d2l"
+
+
+class SrlinuxConfig:
+    """Configuration for the SR Linux switch host."""
+
+    def __init__(self):
+        """Initialize configuration with default values."""
+        self.mgmt_interface = "eth0"
+        self.switch_interface_start = "eth1"
+        self.switch_interface_count = 4
+        self.switch_hostname = "srl"
+        self.srlinux_image = "ghcr.io/nokia/srlinux:latest"
+        self.srl_type = DEFAULT_SRL_TYPE
+        if os.path.exists(IMAGE_REF_FILE):
+            with open(IMAGE_REF_FILE, "r") as f:
+                image_ref = f.read().strip()
+            if image_ref:
+                self.srlinux_image = image_ref
+
+    def load_from_file(self, config_file: str = CONFIG_FILE) -> None:
+        """Load configuration from shell-style config file.
+
+        :param config_file: Path to configuration file
+        :raises FileNotFoundError: If config file does not exist
+        """
+        if not os.path.exists(config_file):
+            raise FileNotFoundError(f"Configuration file not found: {config_file}")
+
+        with open(config_file, "r") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+
+                if "=" in line:
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+
+                    if key == "MGMT_INTERFACE":
+                        self.mgmt_interface = value
+                    elif key == "SWITCH_INTERFACE_START":
+                        self.switch_interface_start = value
+                    elif key == "SWITCH_INTERFACE_COUNT":
+                        self.switch_interface_count = int(value)
+                    elif key == "SWITCH_HOSTNAME":
+                        self.switch_hostname = value
+                    elif key == "SRLINUX_IMAGE":
+                        self.srlinux_image = value
+                    elif key == "SRL_TYPE":
+                        self.srl_type = value
+
+    def log_config(self) -> None:
+        """Log the current configuration to stderr."""
+        LOG.info("Configuration loaded:")
+        LOG.info(f"  Host Management Interface: {self.mgmt_interface}")
+        LOG.info(f"  Switch Interface Start: {self.switch_interface_start}")
+        LOG.info(f"  Switch Interface Count: {self.switch_interface_count}")
+        LOG.info(f"  Switch Hostname: {self.switch_hostname}")
+        LOG.info(f"  SR Linux Image: {self.srlinux_image}")
+        LOG.info(f"  SR Linux Type: {self.srl_type}")
+
+
+def run_command(
+    cmd: list, check: bool = True, capture_output: bool = True
+) -> subprocess.CompletedProcess:
+    """Run a shell command and return the result.
+
+    :param cmd: Command and arguments as a list
+    :param check: Whether to raise exception on non-zero exit
+    :param capture_output: Whether to capture stdout/stderr
+    :returns: CompletedProcess instance with command results
+    :raises subprocess.CalledProcessError: If command fails and check=True
+    """
+    try:
+        result = subprocess.run(
+            cmd, check=check, capture_output=capture_output, text=True
+        )
+        return result
+    except subprocess.CalledProcessError as e:
+        if check:
+            LOG.error(f"Command failed: {' '.join(cmd)}")
+            LOG.error(f"Exit code: {e.returncode}")
+            if e.stderr:
+                LOG.error(f"Error output: {e.stderr}")
+        raise
+
+
+def get_interface_mac(interface: str) -> str:
+    """Get the MAC address of a network interface.
+
+    :param interface: Network interface name (e.g., 'eth1')
+    :returns: MAC address string
+    :raises RuntimeError: If MAC address cannot be determined
+    """
+    try:
+        result = run_command(["ip", "link", "show", interface])
+        for line in result.stdout.splitlines():
+            if "link/ether" in line:
+                parts = line.split()
+                mac_idx = parts.index("link/ether") + 1
+                if mac_idx < len(parts):
+                    return parts[mac_idx]
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"Failed to get MAC address for interface {interface}: {e}")
+
+    raise RuntimeError(f"No MAC address found for interface: {interface}")
+
+
+def increment_mac(mac: str) -> str:
+    """Increment the last byte of a MAC address.
+
+    :param mac: MAC address in colon-separated format
+    :returns: MAC address with last byte incremented (wrapping at 0xff)
+    """
+    parts = mac.split(":")
+    last_byte = int(parts[-1], 16)
+    last_byte = (last_byte + 1) % 256
+    parts[-1] = format(last_byte, "02x")
+    return ":".join(parts)
+
+
+def parse_interface_name(interface: str) -> Tuple[str, int]:
+    """Parse interface name into base and number.
+
+    :param interface: Interface name (e.g., 'eth2')
+    :returns: Tuple of (base, number) (e.g., ('eth', 2))
+    :raises ValueError: If interface name format is invalid
+    """
+    match = re.match(r"^([a-z]+)(\d+)$", interface)
+    if not match:
+        raise ValueError(f"Invalid interface name: {interface}")
+    return match.group(1), int(match.group(2))
+
+
+def interface_exists(interface: str) -> bool:
+    """Check whether a network interface exists.
+
+    :param interface: Network interface name
+    :returns: True if the interface exists
+    """
+    return run_command(["ip", "link", "show", interface], check=False).returncode == 0
+
+
+def netns_exists() -> bool:
+    """Check whether the SR Linux network namespace exists.
+
+    :returns: True if the named network namespace exists
+    """
+    result = run_command(["ip", "netns", "list"], check=False)
+    if result.returncode != 0:
+        return False
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        if line.split()[0] == NETNS_NAME:
+            return True
+    return False
+
+
+def move_interfaces_to_host(config: SrlinuxConfig) -> bool:
+    """Move interfaces from the network namespace back to the host.
+
+    Interfaces inside the namespace are named eth0..ethN-1; their
+    original host names were SWITCH_INTERFACE_START..+N-1. Each move is
+    done via a temporary name that is unique in both namespaces, which
+    avoids collisions with the host management interface.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    :returns: True only when every interface left the namespace
+    """
+    if_base, start_num = parse_interface_name(config.switch_interface_start)
+
+    all_returned = True
+
+    for i in range(config.switch_interface_count):
+        ns_if = f"eth{i}"
+        host_if = f"{if_base}{start_num + i}"
+        tmp_if = f"hs-move-{i}"
+
+        names_in_ns = [
+            name
+            for name in (ns_if, tmp_if)
+            if run_command(
+                ["ip", "-n", NETNS_NAME, "link", "show", name], check=False
+            ).returncode
+            == 0
+        ]
+        if not names_in_ns:
+            LOG.info(f"Interface {ns_if} not found in netns {NETNS_NAME}, skipping")
+            continue
+
+        LOG.info(f"Moving {ns_if} back to host as {host_if}...")
+        run_command(
+            ["ip", "-n", NETNS_NAME, "link", "set", "dev", ns_if, "name", tmp_if],
+            check=False,
+        )
+        run_command(
+            ["ip", "-n", NETNS_NAME, "link", "set", "dev", tmp_if, "netns", "1"],
+            check=False,
+        )
+        run_command(["ip", "link", "set", "dev", tmp_if, "name", host_if], check=False)
+
+        for name in (ns_if, tmp_if):
+            if (
+                run_command(
+                    ["ip", "-n", NETNS_NAME, "link", "show", name], check=False
+                ).returncode
+                == 0
+            ):
+                LOG.error(f"Failed to return interface {name} to the host")
+                all_returned = False
+
+    return all_returned
+
+
+def cleanup_netns(config: SrlinuxConfig) -> None:
+    """Remove a stale network namespace, returning NICs to the host.
+
+    Deleting a network namespace destroys the interfaces that were
+    moved into it, so the interfaces must be returned to the host
+    first, and the namespace is only deleted when nothing is left in
+    it. This makes srlinux.service safe to restart after a failed or
+    interrupted start.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    """
+    if not netns_exists():
+        return
+
+    LOG.info(f"Cleaning up netns {NETNS_NAME}")
+    if not move_interfaces_to_host(config):
+        LOG.error(
+            f"Keeping netns {NETNS_NAME}: not all interfaces were returned "
+            "to the host (deleting it would lose the NICs)"
+        )
+        return
+
+    run_command(["ip", "netns", "del", NETNS_NAME], check=False)
+
+
+def find_lost_virtio_nics() -> list:
+    """Find virtio NIC PCI functions whose network device is gone.
+
+    Virtio NICs sit two levels down in sysfs: the PCI function is
+    bound by the virtio-pci transport driver, and the virtio device
+    below it (virtioN) is bound by virtio_net, with the net directory
+    holding the registered netdev. A netdev that was destroyed
+    together with a network namespace leaves the PCI function bound to
+    virtio-pci and the virtio device bound to virtio_net, but without
+    a net directory.
+
+    Only functions whose virtio device is currently bound to
+    virtio_net are considered, so virtio block, balloon and other
+    devices are never touched.
+
+    :returns: Sorted list of PCI addresses of lost virtio NICs
+    """
+    lost = []
+    pci_root = "/sys/bus/pci/devices"
+    for addr in sorted(os.listdir(pci_root)):
+        dev_dir = os.path.join(pci_root, addr)
+        try:
+            pci_driver = os.path.basename(os.readlink(os.path.join(dev_dir, "driver")))
+        except OSError:
+            continue
+        if pci_driver != "virtio-pci":
+            continue
+
+        for entry in sorted(os.listdir(dev_dir)):
+            if not entry.startswith("virtio"):
+                continue
+            virtio_dir = os.path.join(dev_dir, entry)
+            if not os.path.isdir(virtio_dir):
+                continue
+            try:
+                virtio_driver = os.path.basename(
+                    os.readlink(os.path.join(virtio_dir, "driver"))
+                )
+            except OSError:
+                continue
+            if virtio_driver != "virtio_net":
+                continue
+            net_dir = os.path.join(virtio_dir, "net")
+            if not os.path.isdir(net_dir) or not os.listdir(net_dir):
+                lost.append(addr)
+                break
+    return lost
+
+
+def wait_for_interfaces(interfaces: list, timeout: int = 15) -> list:
+    """Wait for network interfaces to appear on the host.
+
+    :param interfaces: Interface names to wait for
+    :param timeout: Maximum time to wait in seconds
+    :returns: List of interfaces that are still missing when timed out
+    """
+    missing = [ifname for ifname in interfaces if not interface_exists(ifname)]
+    elapsed = 0
+    while missing and elapsed < timeout:
+        time.sleep(1)
+        elapsed += 1
+        missing = [ifname for ifname in interfaces if not interface_exists(ifname)]
+
+    return missing
+
+
+def recover_lost_interfaces(config: SrlinuxConfig) -> None:
+    """Recreate switch NICs that were lost to namespace destruction.
+
+    SR Linux moves interfaces into its own internal network namespaces
+    (mgmt0 into srbase-mgmt, and one namespace per network-instance).
+    When the container dies abruptly those namespaces are destroyed
+    with it, and the interfaces inside are destroyed as well. On a
+    virtualized switch host the PCI devices survive, so the netdevs can
+    be recreated by removing and rescanning the virtio PCI functions.
+
+    Recovery is conservative: it only touches PCI functions that are
+    bound to the virtio_net driver and have no network device, and only
+    when a configured switch interface is actually missing.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    """
+    if_base, start_num = parse_interface_name(config.switch_interface_start)
+    expected = [
+        f"{if_base}{start_num + i}" for i in range(config.switch_interface_count)
+    ]
+    missing = [ifname for ifname in expected if not interface_exists(ifname)]
+    if not missing:
+        return
+
+    LOG.warning(f"Switch interfaces missing from the host: {missing}")
+
+    lost_nics = find_lost_virtio_nics()
+    if not lost_nics:
+        LOG.warning(
+            "No lost virtio NICs found for PCI recovery; missing interfaces "
+            "cannot be recreated automatically"
+        )
+        return
+
+    LOG.warning(f"Recreating lost virtio NICs via PCI remove+rescan: {lost_nics}")
+    for addr in lost_nics:
+        try:
+            with open(f"/sys/bus/pci/devices/{addr}/remove", "w") as f:
+                f.write("1")
+        except OSError as e:
+            LOG.error(f"Failed to remove PCI device {addr}: {e}")
+            return
+
+    try:
+        with open("/sys/bus/pci/rescan", "w") as f:
+            f.write("1")
+    except OSError as e:
+        LOG.error(f"Failed to trigger PCI rescan: {e}")
+        return
+
+    still_missing = wait_for_interfaces(missing)
+    if still_missing:
+        LOG.warning(
+            f"PCI rescan did not restore: {still_missing}; check 'ip link' "
+            "(recreated devices may have taken other names)"
+        )
+    else:
+        LOG.info(f"PCI recovery restored the missing interfaces: {missing}")
+
+
+def write_topology_file(config: SrlinuxConfig) -> None:
+    """Generate the SR Linux chassis topology file.
+
+    The topology file describes the emulated hardware (chassis type,
+    CPM card, line card and MDA). The base MAC address is derived from
+    the first switch interface so it is stable per instance.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    :raises RuntimeError: If the interface MAC cannot be determined
+    :raises ValueError: If the SR Linux type is unknown
+    """
+    if config.srl_type not in SRL_TOPOLOGIES:
+        raise ValueError(
+            f"Unknown SR Linux type: {config.srl_type} "
+            f"(supported: {', '.join(sorted(SRL_TOPOLOGIES))})"
+        )
+
+    chassis_type, cpm_card_type, card_type, mda_type = SRL_TOPOLOGIES[config.srl_type]
+
+    # Derive the chassis base MAC from the first switch interface that
+    # exists, so a started switch does not hard-fail when the first
+    # interface of the configured range is missing.
+    if_base, start_num = parse_interface_name(config.switch_interface_start)
+    base_mac = None
+    mac_source = None
+    for i in range(config.switch_interface_count):
+        iface = f"{if_base}{start_num + i}"
+        if interface_exists(iface):
+            base_mac = increment_mac(get_interface_mac(iface))
+            mac_source = iface
+            break
+
+    if base_mac is None:
+        raise RuntimeError(
+            "No switch interface exists to derive the chassis base MAC from"
+        )
+
+    LOG.info(f"Chassis base MAC address: {base_mac} (derived from {mac_source})")
+
+    topology = (
+        "chassis_configuration:\n"
+        f'  "chassis_type": {chassis_type}\n'
+        f'  "base_mac": "{base_mac}"\n'
+        f'  "cpm_card_type": {cpm_card_type}\n'
+        "\n"
+        "slot_configuration:\n"
+        "  1:\n"
+        f'    "card_type": {card_type}\n'
+        f'    "mda_type": {mda_type}\n'
+    )
+
+    with open(TOPOLOGY_FILE, "w") as f:
+        f.write(topology)
+    LOG.info(f"Topology file written: {TOPOLOGY_FILE}")
+
+
+def setup_netns(config: SrlinuxConfig) -> bool:
+    """Create the network namespace and move host interfaces into it.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    :returns: True if the setup succeeded, False otherwise
+    """
+    LOG.info(f"Creating network namespace {NETNS_NAME}")
+    run_command(["ip", "netns", "add", NETNS_NAME])
+
+    if_base, start_num = parse_interface_name(config.switch_interface_start)
+
+    for i in range(config.switch_interface_count):
+        host_if = f"{if_base}{start_num + i}"
+        ns_if = f"eth{i}"
+
+        if not interface_exists(host_if):
+            LOG.warning(f"Host interface {host_if} not found, skipping")
+            continue
+
+        LOG.info(f"Moving {host_if} to netns {NETNS_NAME} as {ns_if}...")
+        run_command(["ip", "link", "set", "dev", host_if, "netns", NETNS_NAME])
+        run_command(
+            ["ip", "-n", NETNS_NAME, "link", "set", "dev", host_if, "name", ns_if]
+        )
+        run_command(["ip", "-n", NETNS_NAME, "link", "set", "dev", ns_if, "up"])
+
+    LOG.info(f"Interfaces in netns {NETNS_NAME}:")
+    result = run_command(["ip", "-n", NETNS_NAME, "link", "show"], check=False)
+    for line in result.stdout.strip().split("\n"):
+        LOG.info(line)
+
+    return True
+
+
+def container_running() -> bool:
+    """Check whether the SR Linux container is running.
+
+    :returns: True if the container is in running state
+    """
+    result = run_command(
+        ["podman", "inspect", CONTAINER_NAME, "--format", "{{.State.Running}}"],
+        check=False,
+    )
+    return result.returncode == 0 and result.stdout.strip().lower() == "true"
+
+
+def start_container(config: SrlinuxConfig, data_interface_count: int) -> bool:
+    """Start the SR Linux container.
+
+    The container runs privileged inside the network namespace created
+    by setup_netns, with the generated topology file and the persistent
+    configuration directory bind-mounted.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    :param data_interface_count: Number of dataplane interfaces in the
+        network namespace (CLAB_INTFS)
+    :returns: True if container started successfully, False otherwise
+    """
+    LOG.info("Starting SR Linux container...")
+
+    cmd = [
+        "podman",
+        "run",
+        "-d",
+        "--name",
+        CONTAINER_NAME,
+        "--hostname",
+        config.switch_hostname,
+        "--privileged",
+        # Run the container as root: the image default user is
+        # unprivileged, which breaks `su` and `sr_cli` in exec sessions.
+        "--user",
+        "0:0",
+        f"--network=ns:{NETNS_PATH}",
+        "-e",
+        "SRLINUX=1",
+        "-e",
+        f"CLAB_INTFS={data_interface_count}",
+        "--sysctl",
+        "net.ipv4.ip_forward=0",
+        "--sysctl",
+        "net.ipv6.conf.all.disable_ipv6=0",
+        "--sysctl",
+        "net.ipv6.conf.all.accept_dad=0",
+        "--sysctl",
+        "net.ipv6.conf.default.accept_dad=0",
+        "--sysctl",
+        "net.ipv6.conf.all.autoconf=0",
+        "--sysctl",
+        "net.ipv6.conf.default.autoconf=0",
+        "-v",
+        f"{TOPOLOGY_FILE}:/tmp/topology.yml:ro",
+        "-v",
+        f"{CONFIG_DIR}:/etc/opt/srlinux:rw",
+        "--tmpfs",
+        "/run/netns:rw,nosuid,nodev,noexec",
+        config.srlinux_image,
+        "sudo",
+        "-E",
+        "bash",
+        "-c",
+        "touch /.dockerenv && exec /opt/srlinux/bin/sr_linux",
+    ]
+
+    run_command(cmd)
+
+    if not wait_for_container(60):
+        LOG.error("Container failed to start")
+        log_container_output()
+        return False
+
+    LOG.info("SR Linux container started")
+    return True
+
+
+def log_container_output() -> None:
+    """Log the container output in case of failure."""
+    result = run_command(["podman", "logs", CONTAINER_NAME], check=False)
+    for stream in (result.stdout, result.stderr):
+        if stream:
+            for line in stream.strip().split("\n"):
+                LOG.error(line)
+
+
+def wait_for_container(timeout: int = 60) -> bool:
+    """Wait for the SR Linux container to reach running state.
+
+    :param timeout: Maximum time to wait in seconds
+    :returns: True if container is running, False otherwise
+    """
+    LOG.info(f"Waiting for container to start (timeout: {timeout}s)...")
+    elapsed = 0
+    while elapsed < timeout:
+        if container_running():
+            LOG.info("Container is running")
+            return True
+        time.sleep(2)
+        elapsed += 2
+
+    LOG.error(f"Container not running after {timeout} seconds")
+    return False
+
+
+def wait_for_ready(timeout: int = READY_TIMEOUT) -> bool:
+    """Wait for the SR Linux management server to be ready.
+
+    SR Linux drops the "ready for config" file once the management
+    server has loaded the initial configuration.
+
+    :param timeout: Maximum time to wait in seconds
+    :returns: True if the switch is ready, False otherwise
+    """
+    LOG.info(f"Waiting for SR Linux to be ready (timeout: {timeout}s)...")
+
+    elapsed = 0
+    while elapsed < timeout:
+        if not container_running():
+            LOG.error("SR Linux container exited while booting")
+            log_container_output()
+            return False
+
+        result = run_command(
+            ["podman", "exec", CONTAINER_NAME, "cat", READY_FOR_CONFIG_FILE],
+            check=False,
+        )
+        if result.returncode == 0 and "loaded initial configuration" in result.stdout:
+            LOG.info("SR Linux is ready to accept configuration")
+            return True
+
+        time.sleep(READY_POLL_INTERVAL)
+        elapsed += READY_POLL_INTERVAL
+
+    LOG.error(f"SR Linux not ready after {timeout} seconds")
+    log_container_output()
+    return False
+
+
+def openconfig_supported() -> bool:
+    """Check whether the platform supports the OpenConfig feature.
+
+    Probes the system features state. The raw probe output is logged
+    to make release drift visible: newer
+    SR Linux builds may not expose the `/system features` state or the
+    `system management openconfig` configuration at all (for example
+    when the platform-imgmt feature is active).
+
+    :returns: True if the openconfig feature is present in system state
+    """
+    result = run_command(
+        ["podman", "exec", CONTAINER_NAME, SR_CLI, "-d", OC_FEATURE_CMD],
+        check=False,
+    )
+    if result.stdout and result.stdout.strip():
+        LOG.info(f"OpenConfig feature probe output: {result.stdout.strip()}")
+    if result.stderr and result.stderr.strip():
+        LOG.warning(f"OpenConfig feature probe stderr: {result.stderr.strip()}")
+    supported = result.returncode == 0 and "openconfig" in (result.stdout or "").lower()
+    LOG.info(f"OpenConfig feature supported: {supported}")
+    if not supported:
+        LOG.warning(
+            "OpenConfig data models will not be enabled; the "
+            "'set / system management openconfig' line is dropped. If the "
+            "probe returned no output, verify that the SR Linux release "
+            "exposes /system features (consider pinning SRLINUX_VERSION)"
+        )
+    return supported
+
+
+def prepare_startup_config(oc_supported: bool) -> str:
+    """Stage the startup configuration for the container.
+
+    Uses /etc/hotstack-srlinux/startup-config when provided (written by
+    cloud-init), falling back to the built-in default configuration.
+    Lines requiring the OpenConfig feature are dropped when the
+    platform does not support it.
+
+    :param oc_supported: Whether the OpenConfig feature is supported
+    :returns: Path to the staged startup configuration
+    :raises FileNotFoundError: If no startup configuration is found
+    """
+    if os.path.exists(STARTUP_CONFIG_FILE):
+        source = STARTUP_CONFIG_FILE
+        LOG.info(f"Using startup config from: {STARTUP_CONFIG_FILE}")
+    elif os.path.exists(DEFAULT_STARTUP_CONFIG):
+        source = DEFAULT_STARTUP_CONFIG
+        LOG.info("Using default startup config")
+    else:
+        raise FileNotFoundError("No startup config found")
+
+    with open(source, "r") as f:
+        lines = f.readlines()
+
+    with open(APPLIED_STARTUP_CONFIG, "w") as f:
+        for line in lines:
+            if not oc_supported and line.strip().startswith(OC_CONFIG_PREFIX):
+                LOG.warning(f"Dropping unsupported config line: {line.strip()}")
+                continue
+            f.write(line)
+
+    return APPLIED_STARTUP_CONFIG
+
+
+def apply_startup_config(config_path: str) -> bool:
+    """Apply the startup configuration and save it.
+
+    The set commands and the "commit save" run in a single sr_cli
+    session over the file. A single session keeps the whole
+    transaction in one candidate, so the commit does not depend on
+    candidate state surviving between separate sr_cli invocations, and
+    the configuration persists in the startup configuration file
+    across reboots.
+
+    :param config_path: Path to the startup configuration file
+    :returns: True on success, False otherwise
+    """
+    LOG.info(f"Applying startup config: {config_path}")
+
+    # Append the commit to the staged file so the sr_cli session that
+    # applies the configuration also commits and saves it. The staged
+    # file is rewritten on every start, so the append does not
+    # accumulate across restarts.
+    with open(config_path, "a") as f:
+        f.write("\ncommit save\n")
+
+    run_command(["podman", "cp", config_path, f"{CONTAINER_NAME}:/tmp/startup-config"])
+
+    result = run_command(
+        [
+            "podman",
+            "exec",
+            CONTAINER_NAME,
+            "bash",
+            "-c",
+            f"{SR_CLI} -ed < /tmp/startup-config",
+        ],
+        check=False,
+    )
+    if result.returncode != 0:
+        for stream in (result.stdout, result.stderr):
+            if stream:
+                for line in stream.strip().split("\n"):
+                    LOG.error(line)
+        return False
+
+    if result.stderr and result.stderr.strip():
+        LOG.warning(f"Startup config apply stderr: {result.stderr.strip()}")
+
+    if result.stdout:
+        for line in result.stdout.strip().split("\n"):
+            LOG.info(line)
+
+    LOG.info("Startup config applied and saved")
+    return True
+
+
+def count_data_interfaces(config: SrlinuxConfig) -> int:
+    """Count the host switch interfaces that actually exist.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    :returns: Number of existing host interfaces minus the first one
+        (the switch management interface)
+    """
+    if_base, start_num = parse_interface_name(config.switch_interface_start)
+
+    existing = 0
+    for i in range(config.switch_interface_count):
+        if interface_exists(f"{if_base}{start_num + i}"):
+            existing += 1
+
+    return max(existing - 1, 0)
+
+
+def load_config(strict: bool = True) -> Optional[SrlinuxConfig]:
+    """Load configuration, falling back to defaults when not strict.
+
+    :param strict: Fail when the configuration file is missing or
+        invalid instead of returning default values
+    :returns: SrlinuxConfig instance or None on invalid configuration
+    """
+    config = SrlinuxConfig()
+    try:
+        config.load_from_file()
+    except (FileNotFoundError, ValueError) as e:
+        if strict:
+            LOG.error(f"Failed to load configuration: {e}")
+            return None
+        LOG.warning(f"Could not load configuration ({e}), using defaults")
+    return config
+
+
+def stop_switch(config: SrlinuxConfig) -> None:
+    """Stop the container and return the interfaces to the host.
+
+    The stop sends SIGTERM and allows sr_linux up to 30 seconds to shut
+    down (which may return the management interface from its internal
+    srbase-mgmt namespace to the switch namespace). The namespace is
+    then cleaned up, keeping it when interfaces could not be returned.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    """
+    was_running = container_running()
+    if was_running:
+        LOG.info("Stopping SR Linux container...")
+    # Attempt the stop even when the container does not appear running,
+    # to cover a container stuck in another lifecycle state.
+    run_command(["podman", "stop", "-t", "30", CONTAINER_NAME], check=False)
+
+    cleanup_netns(config)
+
+    if_base, start_num = parse_interface_name(config.switch_interface_start)
+    for i in range(config.switch_interface_count):
+        host_if = f"{if_base}{start_num + i}"
+        if not interface_exists(host_if):
+            LOG.warning(
+                f"Host interface {host_if} was not returned to the host; "
+                "it was likely destroyed with the SR Linux internal "
+                "srbase-mgmt namespace and will be recovered via PCI "
+                "rescan on the next start"
+            )
+
+
+def stop_main() -> int:
+    """Stop the SR Linux switch and return the NICs to the host.
+
+    Deleting the network namespace destroys the interfaces that were
+    moved into it, so they must be returned to the host first.
+
+    :returns: Exit code (0 for success, 1 for failure)
+    """
+    LOG.info("Stopping SR Linux switch...")
+
+    config = load_config(strict=False)
+    if not config:
+        return 1
+
+    stop_switch(config)
+    LOG.info("SR Linux switch stopped")
+    return 0
+
+
+def fail_switch_start(config: SrlinuxConfig, message: str) -> int:
+    """Tear down a partially started switch and report a start failure.
+
+    When the container is left running and the service fails, systemd
+    restarts it by stopping and removing the container from ExecStartPre
+    without a graceful shutdown. That destroys the SR Linux internal
+    namespaces together with the interfaces that were moved into them
+    (mgmt0 lives in srbase-mgmt). To avoid this, stop the switch
+    gracefully here before returning the failure.
+
+    :param config: SrlinuxConfig instance with switch configuration
+    :param message: Failure description to log
+    :returns: Exit code 1
+    """
+    LOG.error(message)
+    if netns_exists() or container_running():
+        LOG.info("Stopping the partially started switch")
+        stop_switch(config)
+    return 1
+
+
+def start_main() -> int:
+    """Start the SR Linux switch.
+
+    Recovers a previously interrupted start, creates the network
+    namespace, moves the switch interfaces into it, starts the SR Linux
+    container and applies the startup configuration.
+
+    :returns: Exit code (0 for success, 1 for failure)
+    """
+    LOG.info("Starting SR Linux switch host setup...")
+
+    config = load_config()
+    if not config:
+        return 1
+    config.log_config()
+
+    # Recover from a previous interrupted start so restarts are safe
+    cleanup_netns(config)
+
+    # Recreate switch NICs that were destroyed with the SR Linux
+    # internal namespaces by an abrupt container stop
+    recover_lost_interfaces(config)
+
+    if not interface_exists(config.switch_interface_start):
+        LOG.error(
+            f"Switch management interface {config.switch_interface_start} "
+            "does not exist and could not be recovered; refusing to start "
+            "without it"
+        )
+        return 1
+
+    data_interface_count = count_data_interfaces(config)
+    LOG.info(f"Dataplane interfaces: {data_interface_count}")
+
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    # SR Linux writes into the config directory as several internal users
+    os.chmod(CONFIG_DIR, 0o777)
+
+    try:
+        write_topology_file(config)
+    except (RuntimeError, ValueError) as e:
+        LOG.error(f"Failed to write topology file: {e}")
+        return 1
+
+    if not setup_netns(config):
+        LOG.error("Failed to set up network namespace")
+        return 1
+
+    if not start_container(config, data_interface_count):
+        return fail_switch_start(config, "Failed to start SR Linux container")
+
+    if not wait_for_ready():
+        return fail_switch_start(config, "SR Linux did not become ready")
+
+    try:
+        startup_config = prepare_startup_config(openconfig_supported())
+    except FileNotFoundError as e:
+        return fail_switch_start(config, f"Failed to prepare startup config: {e}")
+
+    if not apply_startup_config(startup_config):
+        return fail_switch_start(config, "Failed to apply startup config")
+
+    LOG.info("SR Linux switch host setup complete")
+    LOG.info("Container status:")
+    result = run_command(
+        ["podman", "ps", "--filter", f"name={CONTAINER_NAME}"], check=False
+    )
+    for line in result.stdout.strip().split("\n"):
+        LOG.info(line)
+
+    LOG.info(f"To access the switch CLI, run: podman exec -it {CONTAINER_NAME} sr_cli")
+    return 0
+
+
+def main() -> int:
+    """Main entry point for the SR Linux switch host scripts.
+
+    :returns: Exit code (0 for success, 1 for failure)
+    """
+    if "--stop" in sys.argv[1:]:
+        return stop_main()
+
+    return start_main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

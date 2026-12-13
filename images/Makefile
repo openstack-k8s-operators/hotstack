@@ -36,6 +36,11 @@ NXOS_IMAGE_FORMAT            ?= qcow2
 NXOS_DIB_VENV                ?= $(HOME)/nxos-dib-venv
 NXOS_DIB_WORKDIR             ?= $(CURDIR)/.nxos-build
 NXOS_QCOW2_IMAGE             ?=
+SRLINUX_IMAGE_NAME           ?= srlinux-switch-host.qcow2
+SRLINUX_IMAGE_FORMAT         ?= qcow2
+SRLINUX_DIB_VENV             ?= $(HOME)/srlinux-dib-venv
+SRLINUX_DIB_WORKDIR          ?= $(CURDIR)/.srlinux-build
+SRLINUX_VERSION              ?= latest
 VJUNOS_VMM_DATA_IMAGE        ?= vjunos-vmm-data.qcow2
 VJUNOS_VMM_DATA_CONF         ?=
 
@@ -379,6 +384,51 @@ nxos_clean:
 	fi
 	@if [ -d "$(NXOS_DIB_WORKDIR)" ]; then \
 		sudo rm -rf $(NXOS_DIB_WORKDIR); \
+	fi
+
+srlinux: srlinux_dib_setup srlinux_dib_build srlinux_convert
+
+srlinux_dib_setup:
+	@if [ ! -d "$(SRLINUX_DIB_VENV)" ]; then \
+		echo "Creating Python virtual environment at $(SRLINUX_DIB_VENV)..."; \
+		python3 -m venv $(SRLINUX_DIB_VENV); \
+		. $(SRLINUX_DIB_VENV)/bin/activate && \
+		pip install --upgrade pip setuptools wheel && \
+		pip install git+$(DIB_SRC_URL); \
+	else \
+		echo "Virtual environment already exists at $(SRLINUX_DIB_VENV)"; \
+	fi
+
+srlinux_dib_build: srlinux_dib_setup
+	@echo "Building SR Linux image using diskimage-builder..."
+	@mkdir -p $(SRLINUX_DIB_WORKDIR)/cache
+	@. $(SRLINUX_DIB_VENV)/bin/activate && \
+		cd $(CURDIR) && \
+		ELEMENTS_PATH=$(CURDIR)/dib/elements \
+		DIB_IMAGE_CACHE=$(SRLINUX_DIB_WORKDIR)/cache \
+		DIB_DEBUG_TRACE=1 \
+		DIB_SRLINUX_VERSION=$(SRLINUX_VERSION) \
+		diskimage-builder dib/srlinux-image.yaml
+	@echo "SR Linux image built successfully: $(SRLINUX_IMAGE_NAME)"
+
+srlinux_convert:
+ifeq ($(SRLINUX_IMAGE_FORMAT),raw)
+	@echo "Converting SR Linux image to raw format (in-place)..."
+	qemu-img convert -p -f qcow2 -O raw $(SRLINUX_IMAGE_NAME) $(SRLINUX_IMAGE_NAME).tmp
+	mv $(SRLINUX_IMAGE_NAME).tmp $(SRLINUX_IMAGE_NAME)
+	@echo "SR Linux image converted to raw format: $(SRLINUX_IMAGE_NAME)"
+endif
+
+srlinux_clean:
+	rm -f $(SRLINUX_IMAGE_NAME)
+	rm -f $(SRLINUX_IMAGE_NAME).tmp
+	rm -rf $(SRLINUX_DIB_VENV)
+	@if [ -z "$(SRLINUX_DIB_WORKDIR)" ] || [ "$(SRLINUX_DIB_WORKDIR)" = "/" ]; then \
+		echo "ERROR: SRLINUX_DIB_WORKDIR is not set or is dangerous: $(SRLINUX_DIB_WORKDIR)"; \
+		exit 1; \
+	fi
+	@if [ -d "$(SRLINUX_DIB_WORKDIR)" ]; then \
+		sudo rm -rf $(SRLINUX_DIB_WORKDIR); \
 	fi
 
 vjunos_config_disk:

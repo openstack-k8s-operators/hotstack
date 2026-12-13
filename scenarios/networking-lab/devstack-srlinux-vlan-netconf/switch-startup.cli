@@ -1,0 +1,55 @@
+# SR Linux startup configuration (CLI format) for the
+# devstack-srlinux-vlan-netconf scenario.
+#
+# Applied on top of the factory configuration when the switch first
+# boots, then committed and saved to the startup configuration.
+#
+# Credentials: admin/admin (well-known lab credentials)
+
+set / system name host-name switch
+set / system name domain-name stack.lab
+set / system aaa authentication admin-user password admin
+
+# Static management addressing. The switch management Neutron port has
+# a fixed address in the Heat template; configuring it statically is
+# deterministic and does not depend on DHCP lease acquisition. The
+# factory IPv4 DHCP client must be removed first: a static address is
+# not configurable while the dhcp-client container is present.
+delete / interface mgmt0 subinterface 0 ipv4 dhcp-client
+set / interface mgmt0 subinterface 0 admin-state enable
+set / interface mgmt0 subinterface 0 ipv4 admin-state enable
+set / interface mgmt0 subinterface 0 ipv4 address 192.168.32.111/24
+
+# NETCONF over SSH on port 830 in the management network instance.
+# Enabled by factory default on SR Linux >= 24.7.1, re-applied here so
+# that the configuration is explicit and works on older releases.
+set / system ssh-server mgmt-netconf admin-state enable
+set / system ssh-server mgmt-netconf network-instance mgmt
+set / system ssh-server mgmt-netconf port 830
+set / system ssh-server mgmt-netconf disable-shell true
+set / system netconf-server mgmt admin-state enable ssh-server mgmt-netconf
+
+# Enable the OpenConfig data models (requires SR Linux >= 24.10 with
+# the openconfig feature). LLDP must be enabled as well: OpenConfig can
+# only be enabled if the lldp presence container is configured.
+set / system lldp admin-state enable
+set / system management openconfig admin-state enable
+
+# Automatically save the running configuration after every successful
+# commit (running -> startup copy, available since SR Linux 24.7.1).
+# networking-generic-switch commits on the candidate datastore and
+# copies running to startup itself (ngs_save_configuration); the
+# switch-side auto-save additionally persists manual CLI commits.
+set / system configuration auto-save true
+
+# Trunk port to devstack - VLAN membership is managed by ML2 via
+# networking-generic-switch.
+set / interface ethernet-1/1 admin-state enable
+set / interface ethernet-1/1 description "Trunk port to devstack - managed by ML2"
+
+# Ironic node ports - access VLANs are managed by ML2 via
+# networking-generic-switch.
+set / interface ethernet-1/2 admin-state enable
+set / interface ethernet-1/2 description "Ironic node 0 - managed by ML2"
+set / interface ethernet-1/3 admin-state enable
+set / interface ethernet-1/3 description "Ironic node 1 - managed by ML2"
