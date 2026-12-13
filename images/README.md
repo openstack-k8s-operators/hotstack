@@ -548,6 +548,62 @@ make clean
    configuration via cloud-init, including macvtap passthrough networking,
    NXOS interface mapping, and POAP bootstrap support.
 
+#### Building and uploading the SR Linux image to glance
+
+1. Build the SR Linux image (using diskimage-builder):
+
+   ```shell
+   make srlinux
+   ```
+
+   The Nokia SR Linux container image is freely available, so the build
+   pulls `ghcr.io/nokia/srlinux:latest` from the public registry
+   (override with `SRLINUX_VERSION`, e.g.
+   `make srlinux SRLINUX_VERSION=25.7.2`). The build host must have
+   podman and network access to ghcr.io. This will create a Python
+   virtual environment, install diskimage-builder, build the image
+   using the configuration from `dib/srlinux-image.yaml`, and keep it
+   in qcow2 format (default).
+
+   **Note**: SR Linux runs unlicensed in the container image; in that
+   mode the datapath is limited to 1000 packets per second and the
+   switch process restarts once a week, which is fine for lab use. SR
+   Linux also requires the SSSE3 CPU instruction set (configure the
+   hypervisor to use the `host` CPU type).
+
+2. Upload the SR Linux image to Glance:
+
+   ```shell
+   openstack image create hotstack-srlinux \
+     --disk-format qcow2 \
+     --file srlinux-switch-host.qcow2 \
+     --property hw_firmware_type=uefi \
+     --property hw_machine_type=q35 \
+     --property hw_vif_model=e1000
+   ```
+
+   **Note**: The `hw_vif_model=e1000` property is recommended for switch images
+   to avoid virtio checksum offloading issues when connected via OVS/OVN bridge
+   networks.
+
+   **Note**: To convert to raw format (required for Ceph backends):
+
+   ```shell
+   make srlinux SRLINUX_IMAGE_FORMAT=raw
+
+   openstack image create hotstack-srlinux \
+     --disk-format raw \
+     --file srlinux-switch-host.qcow2 \
+     --property hw_firmware_type=uefi \
+     --property hw_machine_type=q35 \
+     --property hw_vif_model=e1000
+   ```
+
+3. See `dib/elements/hotstack-srlinux/README.rst` for details on runtime
+   configuration via cloud-init, including network namespace interface
+   mapping, SR Linux interface mapping (`ethN` -> `ethernet-1/N`), and
+   startup configuration support.
+
 #### Uploading the vJunos-switch image and building config disks
 
 Unlike the other switch images, vJunos does not use a locally built

@@ -7,6 +7,7 @@ This directory contains all files related to building HotStack images using disk
 - **hotstack-controller** - Controller node image with dnsmasq, httpd, and supporting services
 - **hotstack-sonic-vs** - SONiC Virtual Switch image for network lab scenarios
 - **hotstack-ceos** - Arista cEOS switch image for network lab scenarios
+- **hotstack-srlinux** - Nokia SR Linux switch image for network lab scenarios
 - **hotstack-microshift** - MicroShift (lightweight OpenShift) image
 
 ## Contents
@@ -16,6 +17,7 @@ This directory contains all files related to building HotStack images using disk
   - `hotstack-controller/` - Controller node element
   - `hotstack-sonic-vs/` - SONiC Virtual Switch element
   - `hotstack-ceos/` - Arista cEOS element
+  - `hotstack-srlinux/` - Nokia SR Linux element
   - `hotstack-microshift/` - MicroShift element
 - `*.d/` - DIB manifests directories containing build arguments and environment configuration
 
@@ -34,6 +36,9 @@ make sonic
 
 # Build cEOS image
 make ceos
+
+# Build SR Linux image
+make srlinux
 
 # Build MicroShift image
 make microshift

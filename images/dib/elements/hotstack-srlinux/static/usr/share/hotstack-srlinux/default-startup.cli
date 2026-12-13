@@ -1,0 +1,34 @@
+# Default SR Linux startup configuration (CLI format).
+#
+# Applied on top of the factory configuration when the switch first
+# boots (by /usr/local/bin/start-srlinux), after which it is committed
+# and saved to the startup configuration.
+#
+# Override by writing /etc/hotstack-srlinux/startup-config via
+# cloud-init user-data (see the hotstack scenario Heat templates).
+
+# SR Linux admin user password (hash on input). SR Linux >= 22.11.1
+# defaults to admin/NokiaSrl1!, changed here to the well-known lab
+# credentials used by the hotstack scenarios.
+set / system aaa authentication admin-user password admin
+
+# NETCONF over SSH on port 830 in the management network instance.
+# Enabled by factory default on SR Linux >= 24.7.1, re-applied here so
+# that the configuration is explicit and works on older releases.
+set / system ssh-server mgmt-netconf admin-state enable
+set / system ssh-server mgmt-netconf network-instance mgmt
+set / system ssh-server mgmt-netconf port 830
+set / system ssh-server mgmt-netconf disable-shell true
+set / system netconf-server mgmt admin-state enable ssh-server mgmt-netconf
+
+# Enable the OpenConfig data models (requires SR Linux >= 24.10 with
+# the openconfig feature; this line is dropped automatically when the
+# platform does not support the feature). LLDP must be enabled first:
+# OpenConfig can only be enabled if the lldp presence container is
+# configured.
+set / system lldp admin-state enable
+set / system management openconfig admin-state enable
+
+# Automatically save the running configuration after every successful
+# commit (running -> startup copy, available since SR Linux 24.7.1).
+set / system configuration auto-save true
