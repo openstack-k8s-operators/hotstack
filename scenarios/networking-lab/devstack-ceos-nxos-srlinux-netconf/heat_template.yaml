@@ -1,0 +1,1125 @@
+---
+heat_template_version: rocky
+
+description: >
+  Heat template for networking lab with three vendor switches: Arista cEOS,
+  Cisco NX-OS (nested KVM) and Nokia SR Linux, all using VLAN trunking and
+  NETCONF with networking-generic-switch (netconf_openconfig driver on the
+  cEOS and NX-OS switches, netconf_srlinux driver on the SR Linux switch).
+  Each switch attaches one ironic node; the NX-OS switch bootstraps via POAP
+  from a TFTP server on the controller. Includes 3 switches, 1 devstack node,
+  and 3 ironic nodes.
+
+parameters:
+  dns_servers:
+    type: comma_delimited_list
+    default:
+      - 8.8.8.8
+      - 8.8.4.4
+  ntp_servers:
+    type: comma_delimited_list
+    default: []
+  controller_ssh_pub_key:
+    type: string
+  dataplane_ssh_pub_key:
+    type: string
+  router_external_network:
+    type: string
+    default: public
+  floating_ip_network:
+    type: string
+    default: public
+  net_value_specs:
+    type: json
+    default: {}
+
+  controller_params:
+    type: json
+    default:
+      image: hotstack-controller
+      flavor: hotstack.small
+  devstack_params:
+    type: json
+    default:
+      image: ubuntu-noble-server
+      flavor: hotstack.large
+  ironic_params:
+    type: json
+    default:
+      image: CentOS-Stream-GenericCloud-9
+      flavor: hotstack.medium
+  ceos_params:
+    type: json
+    default:
+      image: hotstack-ceos
+      flavor: hotstack.medium
+  nxos_params:
+    type: json
+    default:
+      image: hotstack-nxos
+      flavor: hotstack.xlarge
+  srlinux_params:
+    type: json
+    default:
+      image: hotstack-srlinux
+      flavor: hotstack.medium
+  cdrom_disk_bus:
+    type: string
+    description: >
+      Disk bus type for CDROM device. 'sata' may be required for older versions
+      of OpenStack. Heat patch https://review.opendev.org/c/openstack/heat/+/966688
+      is needed for 'sata' support.
+    default: scsi
+    constraints:
+      - allowed_values:
+          - sata
+          - scsi
+
+resources:
+  #
+  # Networks
+  #
+  machine-net:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  # Simple bridge networks for server attachments
+  devstack-br-net:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  ironic0-br-net:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  ironic1-br-net:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  ironic2-br-net:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  # Shared L2 bus between the devstack trunk port and the trunk port of
+  # each switch. Tenant VLAN frames traversing this network are kept in
+  # sync across the switches by networking-generic-switch.
+  trunk-net:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  tenant-vlan103:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  tenant-vlan104:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  tenant-vlan105:
+    type: OS::Neutron::Net
+    properties:
+      port_security_enabled: false
+      value_specs: {get_param: net_value_specs}
+
+  #
+  # Subnets
+  #
+  machine-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: machine-net}
+      ip_version: 4
+      cidr: 192.168.32.0/24
+      enable_dhcp: true
+      dns_nameservers:
+        - 192.168.32.254
+
+  devstack-br-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: devstack-br-net}
+      ip_version: 4
+      cidr: 172.20.10.0/29
+      enable_dhcp: false
+      gateway_ip: null
+
+  ironic0-br-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: ironic0-br-net}
+      ip_version: 4
+      cidr: 172.20.11.0/29
+      enable_dhcp: false
+      gateway_ip: null
+
+  ironic1-br-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: ironic1-br-net}
+      ip_version: 4
+      cidr: 172.20.12.0/29
+      enable_dhcp: false
+      gateway_ip: null
+
+  ironic2-br-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: ironic2-br-net}
+      ip_version: 4
+      cidr: 172.20.13.0/29
+      enable_dhcp: false
+      gateway_ip: null
+
+  trunk-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: trunk-net}
+      ip_version: 4
+      cidr: 172.20.2.0/24
+      enable_dhcp: false
+      gateway_ip: null
+
+  tenant-vlan103-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: tenant-vlan103}
+      ip_version: 4
+      cidr: 172.20.3.0/24
+      enable_dhcp: false
+      gateway_ip: null
+
+  tenant-vlan104-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: tenant-vlan104}
+      ip_version: 4
+      cidr: 172.20.4.0/24
+      enable_dhcp: false
+      gateway_ip: null
+
+  tenant-vlan105-subnet:
+    type: OS::Neutron::Subnet
+    properties:
+      network: {get_resource: tenant-vlan105}
+      ip_version: 4
+      cidr: 172.20.5.0/24
+      enable_dhcp: false
+      gateway_ip: null
+
+  #
+  # Routers
+  #
+  router:
+    type: OS::Neutron::Router
+    properties:
+      admin_state_up: true
+      external_gateway_info:
+        network: {get_param: router_external_network}
+
+  machine-net-router-interface:
+    type: OS::Neutron::RouterInterface
+    properties:
+      router: {get_resource: router}
+      subnet: {get_resource: machine-subnet}
+
+  #
+  # Controller Instance
+  #
+  controller_users:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        users:
+          - default
+          - name: zuul
+            gecos: "Zuul user"
+            sudo: ALL=(ALL) NOPASSWD:ALL
+            ssh_authorized_keys:
+              - {get_param: controller_ssh_pub_key}
+
+  controller-write-files:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        write_files:
+          - path: /etc/dnsmasq.conf
+            content: |
+              # dnsmasq service config
+              # Include all files in /etc/dnsmasq.d except RPM backup files
+              conf-dir=/etc/dnsmasq.d,.rpmnew,.rpmsave,.rpmorig
+              no-resolv
+            owner: root:dnsmasq
+          - path: /etc/dnsmasq.d/forwarders.conf
+            content:
+              str_replace:
+                template: |
+                  # DNS forwarders records
+                  server=$dns1
+                  server=$dns2
+                params:
+                  $dns1: {get_param: [dns_servers, 0]}
+                  $dns2: {get_param: [dns_servers, 1]}
+            owner: root:dnsmasq
+          - path: /etc/dnsmasq.d/host_records.conf
+            content:
+              str_replace:
+                template: |
+                  # Host records
+                  host-record=controller-0.stack.lab,$controller_ip
+                  host-record=switch-ceos-host.stack.lab,$ceos_host_ip
+                  host-record=switch-ceos.stack.lab,$ceos_mgmt_ip
+                  host-record=switch-nxos-host.stack.lab,$nxos_host_ip
+                  host-record=switch-nxos.stack.lab,$nxos_mgmt_ip
+                  host-record=switch-srlinux-host.stack.lab,$srl_host_ip
+                  host-record=switch-srlinux.stack.lab,$srl_mgmt_ip
+                  host-record=devstack.stack.lab,$devstack_ip
+                params:
+                  $controller_ip: {get_attr: [controller-machine-port, fixed_ips, 0, ip_address]}
+                  $ceos_host_ip: {get_attr: [switch-ceos-machine-port, fixed_ips, 0, ip_address]}
+                  $ceos_mgmt_ip: {get_attr: [switch-ceos-mgmt-port, fixed_ips, 0, ip_address]}
+                  $nxos_host_ip: {get_attr: [switch-nxos-machine-port, fixed_ips, 0, ip_address]}
+                  $nxos_mgmt_ip: {get_attr: [switch-nxos-mgmt-port, fixed_ips, 0, ip_address]}
+                  $srl_host_ip: {get_attr: [switch-srlinux-machine-port, fixed_ips, 0, ip_address]}
+                  $srl_mgmt_ip: {get_attr: [switch-srlinux-mgmt-port, fixed_ips, 0, ip_address]}
+                  $devstack_ip: {get_attr: [devstack-machine-port, fixed_ips, 0, ip_address]}
+            owner: root:dnsmasq
+          - path: /etc/resolv.conf
+            content: |
+              nameserver 127.0.0.1
+            owner: root:root
+          - path: /etc/NetworkManager/conf.d/98-rc-manager.conf
+            content: |
+              [main]
+              rc-manager=unmanaged
+            owner: root:root
+          - path: /etc/dnsmasq.d/tftpboot.conf
+            content: |
+              enable-tftp
+              tftp-root=/var/lib/tftpboot
+              tftp-mtu=1442
+            owner: root:root
+          - path: /var/lib/tftpboot/poap.py
+            content: {get_file: poap.py}
+            owner: root:root
+          - path: /var/lib/tftpboot/poap.cfg
+            content: {get_file: poap.cfg}
+            owner: root:root
+
+  controller-runcmd:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        runcmd:
+          - ['setenforce', 'permissive']
+          - ['sed', '-i', 's/Listen 80/Listen 8081/g', '/etc/httpd/conf/httpd.conf']
+          - ['systemctl', 'enable', 'httpd.service']
+          - ['systemctl', 'start', 'httpd.service']
+          - ['systemctl', 'enable', 'dnsmasq.service']
+          - ['systemctl', 'start', 'dnsmasq.service']
+
+  controller-init:
+    type: OS::Heat::MultipartMime
+    properties:
+      parts:
+        - config: {get_resource: controller_users}
+        - config: {get_resource: controller-write-files}
+        - config: {get_resource: controller-runcmd}
+
+  controller-machine-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      mac_address: "fa:16:9e:81:f6:05"
+      fixed_ips:
+        - ip_address: 192.168.32.254
+
+  controller-floating-ip:
+    depends_on: machine-net-router-interface
+    type: OS::Neutron::FloatingIP
+    properties:
+      floating_network: {get_param: floating_ip_network}
+      port_id: {get_resource: controller-machine-port}
+
+  controller:
+    type: OS::Nova::Server
+    properties:
+      image: {get_param: [controller_params, image]}
+      flavor: {get_param: [controller_params, flavor]}
+      networks:
+        - port: {get_resource: controller-machine-port}
+      user_data_format: RAW
+      user_data: {get_resource: controller-init}
+
+  #
+  # Arista cEOS Switch
+  #
+  # NIC mapping:
+  #   eth0 = Host management (hotstack-ceos image, DHCP)
+  #   eth1 = cEOS Management0 (static 192.168.32.111)
+  #   eth2 = cEOS Ethernet1 (trunk port to devstack)
+  #   eth3 = cEOS Ethernet2 (ironic0 access port)
+  #
+  switch-ceos-init:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        hostname: switch-ceos-host
+        fqdn: switch-ceos-host.stack.lab
+        users:
+          - default
+          - name: zuul
+            gecos: "Zuul user"
+            sudo: ALL=(ALL) NOPASSWD:ALL
+            ssh_authorized_keys:
+              - {get_param: controller_ssh_pub_key}
+              - {get_param: dataplane_ssh_pub_key}
+        write_files:
+          - path: /etc/hotstack-ceos/config
+            content: |
+              MGMT_INTERFACE=eth0
+              SWITCH_INTERFACE_START=eth1
+              SWITCH_INTERFACE_COUNT=3
+              SWITCH_HOSTNAME=switch-ceos
+              CEOS_IMAGE=localhost/ceos:latest
+              ENABLE_SWITCH_PORT_PROMISC=true
+            owner: root:root
+            permissions: '0644'
+          - path: /etc/hotstack-ceos/startup-config
+            content: {get_file: ceos-startup.cfg}
+            owner: root:root
+            permissions: '0644'
+        runcmd:
+          - systemctl start ceos.service
+
+  switch-ceos-machine-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:01"
+      fixed_ips:
+        - ip_address: 192.168.32.11
+
+  switch-ceos-mgmt-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:10"
+      fixed_ips:
+        - ip_address: 192.168.32.111
+
+  switch-ceos-trunk-parent-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: trunk-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:02"
+
+  switch-ceos-trunk-tenant-vlan103-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan103}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:03"
+
+  switch-ceos-trunk-tenant-vlan104-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan104}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:04"
+
+  switch-ceos-trunk-tenant-vlan105-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan105}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:05"
+
+  switch-ceos-trunk:
+    type: OS::Neutron::Trunk
+    properties:
+      port: {get_resource: switch-ceos-trunk-parent-port}
+      sub_ports:
+        - port: {get_resource: switch-ceos-trunk-tenant-vlan103-port}
+          segmentation_id: 103
+          segmentation_type: vlan
+        - port: {get_resource: switch-ceos-trunk-tenant-vlan104-port}
+          segmentation_id: 104
+          segmentation_type: vlan
+        - port: {get_resource: switch-ceos-trunk-tenant-vlan105-port}
+          segmentation_id: 105
+          segmentation_type: vlan
+
+  switch-ceos-ironic0-br-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: ironic0-br-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:01:06"
+
+  switch-ceos:
+    type: OS::Nova::Server
+    depends_on: switch-ceos-trunk
+    properties:
+      image: {get_param: [ceos_params, image]}
+      flavor: {get_param: [ceos_params, flavor]}
+      config_drive: false
+      networks:
+        - port: {get_resource: switch-ceos-machine-port}
+        - port: {get_resource: switch-ceos-mgmt-port}
+        - port: {get_attr: [switch-ceos-trunk, port_id]}
+        - port: {get_resource: switch-ceos-ironic0-br-port}
+      user_data_format: RAW
+      user_data: {get_resource: switch-ceos-init}
+
+  #
+  # Cisco NX-OS Switch (nested KVM on CentOS 9 host)
+  #
+  # NIC mapping:
+  #   eth0 = Host management (CentOS, NM-managed, DHCP)
+  #   eth1 = NXOS mgmt0 (macvtap passthrough, POAP DHCP)
+  #   eth2 = NXOS Ethernet1/1 (macvtap, trunk port to devstack)
+  #   eth3 = NXOS Ethernet1/2 (macvtap, ironic1 access port)
+  #
+  switch-nxos-init:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        hostname: switch-nxos-host
+        fqdn: switch-nxos-host.stack.lab
+        users:
+          - default
+          - name: zuul
+            gecos: "Zuul user"
+            sudo: ALL=(ALL) NOPASSWD:ALL
+            ssh_authorized_keys:
+              - {get_param: controller_ssh_pub_key}
+              - {get_param: dataplane_ssh_pub_key}
+        write_files:
+          - path: /etc/hotstack-nxos/config
+            content: |
+              MGMT_INTERFACE=eth0
+              SWITCH_INTERFACE_START=eth1
+              SWITCH_INTERFACE_COUNT=3
+              NXOS_RAM=8192
+              NXOS_VCPUS=2
+              CONSOLE_PORT=55001
+            owner: root:root
+            permissions: '0644'
+        runcmd:
+          - systemctl start nxos.service
+
+  switch-nxos-extra-dhcp-opts-value:
+    type: OS::Heat::Value
+    properties:
+      type: json
+      value:
+        extra_dhcp_opts:
+          - opt_name: "66"
+            opt_value:
+              str_replace:
+                template: "$server_address"
+                params:
+                  $server_address: {get_attr: [controller-machine-port, fixed_ips, 0, ip_address]}
+            ip_version: 4
+          - opt_name: "67"
+            opt_value: "poap.py"
+            ip_version: 4
+
+  switch-nxos-machine-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:01"
+      fixed_ips:
+        - ip_address: 192.168.32.12
+
+  switch-nxos-mgmt-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:10"
+      fixed_ips:
+        - ip_address: 192.168.32.112
+      value_specs: {get_attr: [switch-nxos-extra-dhcp-opts-value, value]}
+
+  switch-nxos-trunk-parent-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: trunk-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:02"
+
+  switch-nxos-trunk-tenant-vlan103-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan103}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:03"
+
+  switch-nxos-trunk-tenant-vlan104-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan104}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:04"
+
+  switch-nxos-trunk-tenant-vlan105-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan105}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:05"
+
+  switch-nxos-trunk:
+    type: OS::Neutron::Trunk
+    properties:
+      port: {get_resource: switch-nxos-trunk-parent-port}
+      sub_ports:
+        - port: {get_resource: switch-nxos-trunk-tenant-vlan103-port}
+          segmentation_id: 103
+          segmentation_type: vlan
+        - port: {get_resource: switch-nxos-trunk-tenant-vlan104-port}
+          segmentation_id: 104
+          segmentation_type: vlan
+        - port: {get_resource: switch-nxos-trunk-tenant-vlan105-port}
+          segmentation_id: 105
+          segmentation_type: vlan
+
+  switch-nxos-ironic1-br-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: ironic1-br-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:dd:02:06"
+
+  switch-nxos:
+    type: OS::Nova::Server
+    depends_on: switch-nxos-trunk
+    properties:
+      image: {get_param: [nxos_params, image]}
+      flavor: {get_param: [nxos_params, flavor]}
+      config_drive: false
+      networks:
+        - port: {get_resource: switch-nxos-machine-port}
+        - port: {get_resource: switch-nxos-mgmt-port}
+        - port: {get_attr: [switch-nxos-trunk, port_id]}
+        - port: {get_resource: switch-nxos-ironic1-br-port}
+      user_data_format: RAW
+      user_data: {get_resource: switch-nxos-init}
+
+  #
+  # Nokia SR Linux Switch
+  #
+  # NIC mapping:
+  #   eth0 = Host management (hotstack-srlinux image, DHCP)
+  #   eth1 = SR Linux mgmt0 (static 192.168.32.113)
+  #   eth2 = SR Linux ethernet-1/1 (trunk port to devstack)
+  #   eth3 = SR Linux ethernet-1/2 (ironic2 access port)
+  #
+  switch-srlinux-init:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        hostname: switch-srlinux-host
+        fqdn: switch-srlinux-host.stack.lab
+        users:
+          - default
+          - name: zuul
+            gecos: "Zuul user"
+            sudo: ALL=(ALL) NOPASSWD:ALL
+            ssh_authorized_keys:
+              - {get_param: controller_ssh_pub_key}
+              - {get_param: dataplane_ssh_pub_key}
+        write_files:
+          - path: /etc/hotstack-srlinux/config
+            content: |
+              MGMT_INTERFACE=eth0
+              SWITCH_INTERFACE_START=eth1
+              SWITCH_INTERFACE_COUNT=3
+              SWITCH_HOSTNAME=switch-srlinux
+              SRL_TYPE=ixr-d2l
+            owner: root:root
+            permissions: '0644'
+          - path: /etc/hotstack-srlinux/startup-config
+            content: {get_file: srlinux-startup.cli}
+            owner: root:root
+            permissions: '0644'
+        runcmd:
+          - systemctl start srlinux.service
+
+  switch-srlinux-machine-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:01"
+      fixed_ips:
+        - ip_address: 192.168.32.13
+
+  switch-srlinux-mgmt-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:10"
+      fixed_ips:
+        - ip_address: 192.168.32.113
+
+  switch-srlinux-trunk-parent-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: trunk-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:02"
+
+  switch-srlinux-trunk-tenant-vlan103-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan103}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:03"
+
+  switch-srlinux-trunk-tenant-vlan104-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan104}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:04"
+
+  switch-srlinux-trunk-tenant-vlan105-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan105}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:05"
+
+  switch-srlinux-trunk:
+    type: OS::Neutron::Trunk
+    properties:
+      port: {get_resource: switch-srlinux-trunk-parent-port}
+      sub_ports:
+        - port: {get_resource: switch-srlinux-trunk-tenant-vlan103-port}
+          segmentation_id: 103
+          segmentation_type: vlan
+        - port: {get_resource: switch-srlinux-trunk-tenant-vlan104-port}
+          segmentation_id: 104
+          segmentation_type: vlan
+        - port: {get_resource: switch-srlinux-trunk-tenant-vlan105-port}
+          segmentation_id: 105
+          segmentation_type: vlan
+
+  switch-srlinux-ironic2-br-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: ironic2-br-net}
+      port_security_enabled: false
+      mac_address: "22:57:f8:ee:01:06"
+
+  switch-srlinux:
+    type: OS::Nova::Server
+    depends_on: switch-srlinux-trunk
+    properties:
+      image: {get_param: [srlinux_params, image]}
+      flavor: {get_param: [srlinux_params, flavor]}
+      config_drive: false
+      networks:
+        - port: {get_resource: switch-srlinux-machine-port}
+        - port: {get_resource: switch-srlinux-mgmt-port}
+        - port: {get_attr: [switch-srlinux-trunk, port_id]}
+        - port: {get_resource: switch-srlinux-ironic2-br-port}
+      user_data_format: RAW
+      user_data: {get_resource: switch-srlinux-init}
+
+  #
+  # Devstack Instance
+  #
+  devstack_users:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        users:
+          - default
+          - name: stack
+            gecos: "Stack user"
+            sudo: ALL=(ALL) NOPASSWD:ALL
+            homedir: /opt/stack
+            shell: /bin/bash
+            ssh_authorized_keys:
+              - {get_param: controller_ssh_pub_key}
+              - {get_param: dataplane_ssh_pub_key}
+
+  devstack-network-config:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        hostname: devstack
+        fqdn: devstack.stack.lab
+
+  devstack-write-files:
+    type: OS::Heat::CloudConfig
+    properties:
+      cloud_config:
+        write_files:
+          - path: /etc/hotstack/local.conf.j2
+            content:
+              get_file: local.conf.j2
+            owner: root:root
+            permissions: '0644'
+
+  devstack-init:
+    type: OS::Heat::MultipartMime
+    properties:
+      parts:
+        - config: {get_resource: devstack_users}
+        - config: {get_resource: devstack-network-config}
+        - config: {get_resource: devstack-write-files}
+
+  devstack-machine-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: machine-net}
+      port_security_enabled: false
+      mac_address: "fa:16:9e:81:f6:20"
+      fixed_ips:
+        - ip_address: 192.168.32.20
+
+  devstack-trunk-parent-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: trunk-net}
+      port_security_enabled: false
+      mac_address: "fa:16:9e:81:f6:21"
+
+  devstack-tenant-vlan103-subport:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan103}
+      port_security_enabled: false
+
+  devstack-tenant-vlan104-subport:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan104}
+      port_security_enabled: false
+
+  devstack-tenant-vlan105-subport:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: tenant-vlan105}
+      port_security_enabled: false
+
+  devstack-trunk:
+    type: OS::Neutron::Trunk
+    properties:
+      port: {get_resource: devstack-trunk-parent-port}
+      sub_ports:
+        - port: {get_resource: devstack-tenant-vlan103-subport}
+          segmentation_id: 103
+          segmentation_type: vlan
+        - port: {get_resource: devstack-tenant-vlan104-subport}
+          segmentation_id: 104
+          segmentation_type: vlan
+        - port: {get_resource: devstack-tenant-vlan105-subport}
+          segmentation_id: 105
+          segmentation_type: vlan
+
+  devstack:
+    type: OS::Nova::Server
+    depends_on: devstack-trunk
+    properties:
+      image: {get_param: [devstack_params, image]}
+      flavor: {get_param: [devstack_params, flavor]}
+      networks:
+        - port: {get_resource: devstack-machine-port}
+        - port: {get_attr: [devstack-trunk, port_id]}
+      user_data_format: RAW
+      user_data: {get_resource: devstack-init}
+
+  #
+  # Ironic Nodes
+  #
+  ironic0-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: ironic0-br-net}
+      port_security_enabled: false
+      mac_address: "20:57:f8:bb:00:01"
+
+  ironic0:
+    type: OS::Nova::Server
+    properties:
+      flavor: {get_param: [ironic_params, flavor]}
+      image: {get_param: [ironic_params, image]}
+      networks:
+        - port: {get_resource: ironic0-port}
+
+  ironic1-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: ironic1-br-net}
+      port_security_enabled: false
+      mac_address: "20:57:f8:bb:00:02"
+
+  ironic1:
+    type: OS::Nova::Server
+    properties:
+      flavor: {get_param: [ironic_params, flavor]}
+      image: {get_param: [ironic_params, image]}
+      networks:
+        - port: {get_resource: ironic1-port}
+
+  ironic2-port:
+    type: OS::Neutron::Port
+    properties:
+      network: {get_resource: ironic2-br-net}
+      port_security_enabled: false
+      mac_address: "20:57:f8:bb:00:03"
+
+  ironic2:
+    type: OS::Nova::Server
+    properties:
+      flavor: {get_param: [ironic_params, flavor]}
+      image: {get_param: [ironic_params, image]}
+      networks:
+        - port: {get_resource: ironic2-port}
+
+outputs:
+  wait_for_hosts:
+    description: >
+      List of hosts and ports to wait for before proceeding with deployment.
+      Used by the controller role to block until slow-booting services are
+      ready. All three switches are managed by networking-generic-switch over
+      NETCONF, so automation must wait for each NETCONF agent to come up. The
+      NX-OS switch bootstraps itself via POAP on first boot and takes the
+      longest.
+    value:
+      - host: switch-ceos.stack.lab
+        port: 830
+        timeout: 900
+      - host: switch-nxos.stack.lab
+        port: 830
+        timeout: 1800
+      - host: switch-srlinux.stack.lab
+        port: 830
+        timeout: 600
+
+  controller_floating_ip:
+    description: Controller Floating IP
+    value: {get_attr: [controller-floating-ip, floating_ip_address]}
+
+  controller_ansible_host:
+    description: >
+      Controller ansible host, this struct can be passed to the ansible.builtin.add_host module
+    value:
+      name: controller-0
+      ansible_user: zuul
+      ansible_host: {get_attr: [controller-floating-ip, floating_ip_address]}
+      ansible_port: 22
+      # Zuul forces ansible_ssh_common_args/ansible_ssh_extra_args via extra-vars
+      # (see https://review.opendev.org/c/zuul/zuul/+/1019280), so host key checking
+      # must be disabled with the per-host connection variable instead.
+      ansible_host_key_checking: false
+      groups: controllers
+
+  devstack_ansible_host:
+    description: >
+      Devstack ansible host, this struct can be passed to the ansible.builtin.add_host module.
+      Uses ProxyJump through the controller for SSH access.
+    value:
+      name: devstack
+      ansible_user: stack
+      ansible_host: {get_attr: [devstack-machine-port, fixed_ips, 0, ip_address]}
+      ansible_port: 22
+      ansible_ssh_common_args:
+        str_replace:
+          template: '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ProxyJump=zuul@$controller_ip'
+          params:
+            $controller_ip: {get_attr: [controller-floating-ip, floating_ip_address]}
+      ansible_ssh_private_key_file: '~/.ssh/id_rsa'
+      groups: devstack_nodes
+
+  devstack_netplan_config:
+    description: >
+      Complete netplan configuration for devstack node to be written by Ansible
+    value:
+      network:
+        version: 2
+        ethernets:
+          enp3s0:
+            match:
+              macaddress: "fa:16:9e:81:f6:20"
+            dhcp4: true
+            set-name: "enp3s0"
+            mtu: 1500
+          enp4s0:
+            match:
+              macaddress: "fa:16:9e:81:f6:21"
+            dhcp4: false
+            dhcp6: false
+            set-name: trunk0
+            mtu: 1500
+
+  sushy_emulator_uuids:
+    description: UUIDs of instances to manage with sushy-tools - RedFish virtual BMC
+    value:
+      ironic0: {get_resource: ironic0}
+      ironic1: {get_resource: ironic1}
+      ironic2: {get_resource: ironic2}
+
+  sushy_tools_vmedia_type:
+    description: Virtual media implementation type for sushy-tools (rescue or volumeRebuild)
+    value: rescue
+
+  ironic_nodes:
+    description: Ironic nodes YAML, used with openstack baremetal create to enroll nodes in Openstack Ironic
+    value:
+      nodes:
+        - name: ironic0
+          driver: redfish
+          bios_interface: no-bios
+          boot_interface: redfish-virtual-media
+          network_interface: neutron
+          driver_info:
+            redfish_address: http://controller-0.stack.lab:8000
+            redfish_system_id:
+              str_replace:
+                template: "/redfish/v1/Systems/$SYS_ID"
+                params:
+                  $SYS_ID: {get_resource: ironic0}
+            redfish_username: admin
+            redfish_password: password
+          properties:
+            cpu_arch: x86_64
+            cpus: 1
+            memory_mb: 1024
+            local_gb: 15
+            capabilities: boot_mode:uefi
+          ports:
+            - address: {get_attr: [ironic0-port, mac_address]}
+              physical_network: public
+              local_link_connection:
+                switch_info: switch-ceos.stack.lab
+                switch_id: "22:57:f8:dd:01:01"
+                port_id: "Ethernet2"
+        - name: ironic1
+          driver: redfish
+          bios_interface: no-bios
+          boot_interface: redfish-virtual-media
+          network_interface: neutron
+          driver_info:
+            redfish_address: http://controller-0.stack.lab:8000
+            redfish_system_id:
+              str_replace:
+                template: "/redfish/v1/Systems/$SYS_ID"
+                params:
+                  $SYS_ID: {get_resource: ironic1}
+            redfish_username: admin
+            redfish_password: password
+          properties:
+            cpu_arch: x86_64
+            cpus: 1
+            memory_mb: 1024
+            local_gb: 15
+            capabilities: boot_mode:uefi
+          ports:
+            - address: {get_attr: [ironic1-port, mac_address]}
+              physical_network: public
+              local_link_connection:
+                switch_info: switch-nxos.stack.lab
+                switch_id: "22:57:f8:dd:02:10"
+                port_id: "eth1/2"
+        - name: ironic2
+          driver: redfish
+          bios_interface: no-bios
+          boot_interface: redfish-virtual-media
+          network_interface: neutron
+          driver_info:
+            redfish_address: http://controller-0.stack.lab:8000
+            redfish_system_id:
+              str_replace:
+                template: "/redfish/v1/Systems/$SYS_ID"
+                params:
+                  $SYS_ID: {get_resource: ironic2}
+            redfish_username: admin
+            redfish_password: password
+          properties:
+            cpu_arch: x86_64
+            cpus: 1
+            memory_mb: 1024
+            local_gb: 15
+            capabilities: boot_mode:uefi
+          ports:
+            - address: {get_attr: [ironic2-port, mac_address]}
+              physical_network: public
+              local_link_connection:
+                switch_info: switch-srlinux.stack.lab
+                switch_id: "22:57:f8:ee:01:01"
+                port_id: "ethernet-1/2"
+
+  ansible_inventory:
+    description: Ansible inventory
+    value:
+      all:
+        children:
+          controllers:
+            vars:
+          switches:
+            vars:
+          devstack_nodes:
+            vars:
+      localhosts:
+        hosts:
+          localhost:
+            ansible_connection: local
+      controllers:
+        hosts:
+          controller0:
+            ansible_host: {get_attr: [controller-machine-port, fixed_ips, 0, ip_address]}
+            ansible_user: zuul
+            ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
+            ansible_ssh_private_key_file: '~/.ssh/id_rsa'
+      switches:
+        hosts:
+          switch-ceos:
+            ansible_host: {get_attr: [switch-ceos-machine-port, fixed_ips, 0, ip_address]}
+            ansible_user: admin
+            ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
+            ansible_ssh_private_key_file: '~/.ssh/id_rsa'
+          switch-nxos:
+            ansible_host: {get_attr: [switch-nxos-machine-port, fixed_ips, 0, ip_address]}
+            ansible_user: zuul
+            ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
+            ansible_ssh_private_key_file: '~/.ssh/id_rsa'
+          switch-srlinux:
+            ansible_host: {get_attr: [switch-srlinux-machine-port, fixed_ips, 0, ip_address]}
+            ansible_user: admin
+            ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
+            ansible_ssh_private_key_file: '~/.ssh/id_rsa'
+      devstack_nodes:
+        hosts:
+          devstack:
+            ansible_host: {get_attr: [devstack-machine-port, fixed_ips, 0, ip_address]}
+            ansible_user: stack
+            ansible_ssh_common_args: '-o StrictHostKeyChecking=no'
+            ansible_ssh_private_key_file: '~/.ssh/id_rsa'

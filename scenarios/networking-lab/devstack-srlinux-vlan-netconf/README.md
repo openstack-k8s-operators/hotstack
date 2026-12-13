@@ -26,12 +26,6 @@ openstack image create hotstack-srlinux \
   --property hw_vif_model=e1000
 ```
 
-Prerequisite: the `netconf_srlinux` device driver is not in
-networking-generic-switch master yet; while its review is in flight the
-scenario installs NGS from the review change
-(`refs/changes/24/1020424/1`, see `local.conf.j2`). Once the driver
-merges upstream this becomes a plain master install.
-
 Deploy the scenario:
 
 ```bash
