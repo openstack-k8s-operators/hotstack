@@ -18,37 +18,41 @@
 SR Linux Container Startup Script
 
 Manages the lifecycle of a Nokia SR Linux containerized switch on the
-switch host: network namespace setup, moving host interfaces into the
-SR Linux network namespace, chassis topology file generation, container
-startup and first-boot startup configuration.
+switch host: bridge/veth interface plumbing, chassis topology file
+generation, container startup and first-boot startup configuration.
 
-SR Linux requires all dataplane interfaces to be present in the
-container network namespace before the sr_linux process starts (no
-hotplug support). This script therefore creates a named network
-namespace ("srl"), moves the switch data interfaces into it, and starts
-the container with --network=ns:/run/netns/srl so the switch sees them
-at boot:
+SR Linux's emulated datapath (XDP) forwards traffic between veth
+interfaces only. This script therefore keeps the physical NICs on the
+host and wires each switch port through a per-port Linux bridge joined
+to a veth pair: the host end of the pair is a bridge member next to
+the physical NIC, and the namespace end carries the SR Linux interface
+name. The container shares the namespace via
+--network=ns:/run/netns/srl:
 
-  Host eth1 -> Namespace eth0 = SR Linux mgmt0
-  Host eth2 -> Namespace eth1 = SR Linux ethernet-1/1
-  Host eth3 -> Namespace eth2 = SR Linux ethernet-1/2
-  Host eth4 -> Namespace eth3 = SR Linux ethernet-1/3
+  Host eth1 -> bridge hs-srl-br-0 -> veth -> Namespace eth0 = SR Linux mgmt0
+  Host eth2 -> bridge hs-srl-br-1 -> veth -> Namespace e1-1 = SR Linux ethernet-1/1
+  Host eth3 -> bridge hs-srl-br-2 -> veth -> Namespace e1-2 = SR Linux ethernet-1/2
+  Host eth4 -> bridge hs-srl-br-3 -> veth -> Namespace e1-3 = SR Linux ethernet-1/3
+
+SR Linux enumerates data-plane interfaces by name: the netdevs in
+the namespace must be named e1-<port> for the switch to adopt them as
+ethernet-1/<port>. The management interface is adopted from eth0 and
+renamed to mgmt0 by SR Linux itself.
 
 The startup configuration is applied as a CLI overlay on top of the
 factory configuration and committed with "commit save" so it persists
 in /etc/opt/srlinux/config.json across reboots.
 
-Note that SR Linux moves the management interface into its own internal
-network namespace (srbase-mgmt), and interfaces assigned to a
-network-instance into per-instance namespaces. If the container dies
-abruptly, those namespaces are destroyed and the interfaces inside are
-lost. The host script therefore tears down the switch gracefully on
-failures, and recreates lost switch NICs via a virtio PCI rescan on the
-next start.
+The physical NICs never leave the host and the bridge/veth plumbing is
+pure software, so the switch lifecycle is restart-safe by construction:
+stopping the switch removes the container, the namespace and the
+bridges, and the next start recreates the plumbing. A failed start
+tears the switch down gracefully so a systemd restart begins from a
+clean state.
 
 Designed to be invoked by systemd on boot (srlinux.service): without
-arguments to start the switch, or with --stop to stop the container and
-return the interfaces to the host.
+arguments to start the switch, or with --stop to stop the container
+and remove the plumbing.
 """
 
 import logging
@@ -77,6 +81,16 @@ APPLIED_STARTUP_CONFIG = f"{BASE_DIR}/startup-config"
 NETNS_NAME = "srl"
 NETNS_PATH = f"/run/netns/{NETNS_NAME}"
 CONTAINER_NAME = "srl"
+
+# Host-side plumbing names: one bridge and one veth pair per switch
+# port. The namespace end of each veth pair is renamed to the SR Linux
+# interface name after it is moved into the namespace. The host end
+# stays on the host as a member of the per-port bridge.
+BRIDGE_PREFIX = "hs-srl-br"
+VETH_HOST_PREFIX = "hs-srl-veth"
+VETH_PEER_PREFIX = "hs-srl-peer"
+# veth MTU, sized so SR Linux never clips frames on the plumbing
+VETH_MTU = 9500
 
 # Time to wait for SR Linux to boot
 READY_TIMEOUT = 300
@@ -266,211 +280,25 @@ def netns_exists() -> bool:
     return False
 
 
-def move_interfaces_to_host(config: SrlinuxConfig) -> bool:
-    """Move interfaces from the network namespace back to the host.
-
-    Interfaces inside the namespace are named eth0..ethN-1; their
-    original host names were SWITCH_INTERFACE_START..+N-1. Each move is
-    done via a temporary name that is unique in both namespaces, which
-    avoids collisions with the host management interface.
-
-    :param config: SrlinuxConfig instance with switch configuration
-    :returns: True only when every interface left the namespace
-    """
-    if_base, start_num = parse_interface_name(config.switch_interface_start)
-
-    all_returned = True
-
-    for i in range(config.switch_interface_count):
-        ns_if = f"eth{i}"
-        host_if = f"{if_base}{start_num + i}"
-        tmp_if = f"hs-move-{i}"
-
-        names_in_ns = [
-            name
-            for name in (ns_if, tmp_if)
-            if run_command(
-                ["ip", "-n", NETNS_NAME, "link", "show", name], check=False
-            ).returncode
-            == 0
-        ]
-        if not names_in_ns:
-            LOG.info(f"Interface {ns_if} not found in netns {NETNS_NAME}, skipping")
-            continue
-
-        LOG.info(f"Moving {ns_if} back to host as {host_if}...")
-        run_command(
-            ["ip", "-n", NETNS_NAME, "link", "set", "dev", ns_if, "name", tmp_if],
-            check=False,
-        )
-        run_command(
-            ["ip", "-n", NETNS_NAME, "link", "set", "dev", tmp_if, "netns", "1"],
-            check=False,
-        )
-        run_command(["ip", "link", "set", "dev", tmp_if, "name", host_if], check=False)
-
-        for name in (ns_if, tmp_if):
-            if (
-                run_command(
-                    ["ip", "-n", NETNS_NAME, "link", "show", name], check=False
-                ).returncode
-                == 0
-            ):
-                LOG.error(f"Failed to return interface {name} to the host")
-                all_returned = False
-
-    return all_returned
-
-
 def cleanup_netns(config: SrlinuxConfig) -> None:
-    """Remove a stale network namespace, returning NICs to the host.
+    """Remove the namespace and bridge/veth plumbing from a previous run.
 
-    Deleting a network namespace destroys the interfaces that were
-    moved into it, so the interfaces must be returned to the host
-    first, and the namespace is only deleted when nothing is left in
-    it. This makes srlinux.service safe to restart after a failed or
-    interrupted start.
+    Deleting the namespace destroys the veth namespace ends (and their
+    host peers with them); deleting the bridges un-enslaves the
+    physical NICs, which stay on the host throughout. The veth host
+    ends are deleted explicitly as well, in case a previous run failed
+    between creating a veth pair and moving its peer into the
+    namespace. Teardown is always safe and idempotent.
 
     :param config: SrlinuxConfig instance with switch configuration
     """
-    if not netns_exists():
-        return
-
-    LOG.info(f"Cleaning up netns {NETNS_NAME}")
-    if not move_interfaces_to_host(config):
-        LOG.error(
-            f"Keeping netns {NETNS_NAME}: not all interfaces were returned "
-            "to the host (deleting it would lose the NICs)"
-        )
-        return
-
+    had_netns = netns_exists()
     run_command(["ip", "netns", "del", NETNS_NAME], check=False)
-
-
-def find_lost_virtio_nics() -> list:
-    """Find virtio NIC PCI functions whose network device is gone.
-
-    Virtio NICs sit two levels down in sysfs: the PCI function is
-    bound by the virtio-pci transport driver, and the virtio device
-    below it (virtioN) is bound by virtio_net, with the net directory
-    holding the registered netdev. A netdev that was destroyed
-    together with a network namespace leaves the PCI function bound to
-    virtio-pci and the virtio device bound to virtio_net, but without
-    a net directory.
-
-    Only functions whose virtio device is currently bound to
-    virtio_net are considered, so virtio block, balloon and other
-    devices are never touched.
-
-    :returns: Sorted list of PCI addresses of lost virtio NICs
-    """
-    lost = []
-    pci_root = "/sys/bus/pci/devices"
-    for addr in sorted(os.listdir(pci_root)):
-        dev_dir = os.path.join(pci_root, addr)
-        try:
-            pci_driver = os.path.basename(os.readlink(os.path.join(dev_dir, "driver")))
-        except OSError:
-            continue
-        if pci_driver != "virtio-pci":
-            continue
-
-        for entry in sorted(os.listdir(dev_dir)):
-            if not entry.startswith("virtio"):
-                continue
-            virtio_dir = os.path.join(dev_dir, entry)
-            if not os.path.isdir(virtio_dir):
-                continue
-            try:
-                virtio_driver = os.path.basename(
-                    os.readlink(os.path.join(virtio_dir, "driver"))
-                )
-            except OSError:
-                continue
-            if virtio_driver != "virtio_net":
-                continue
-            net_dir = os.path.join(virtio_dir, "net")
-            if not os.path.isdir(net_dir) or not os.listdir(net_dir):
-                lost.append(addr)
-                break
-    return lost
-
-
-def wait_for_interfaces(interfaces: list, timeout: int = 15) -> list:
-    """Wait for network interfaces to appear on the host.
-
-    :param interfaces: Interface names to wait for
-    :param timeout: Maximum time to wait in seconds
-    :returns: List of interfaces that are still missing when timed out
-    """
-    missing = [ifname for ifname in interfaces if not interface_exists(ifname)]
-    elapsed = 0
-    while missing and elapsed < timeout:
-        time.sleep(1)
-        elapsed += 1
-        missing = [ifname for ifname in interfaces if not interface_exists(ifname)]
-
-    return missing
-
-
-def recover_lost_interfaces(config: SrlinuxConfig) -> None:
-    """Recreate switch NICs that were lost to namespace destruction.
-
-    SR Linux moves interfaces into its own internal network namespaces
-    (mgmt0 into srbase-mgmt, and one namespace per network-instance).
-    When the container dies abruptly those namespaces are destroyed
-    with it, and the interfaces inside are destroyed as well. On a
-    virtualized switch host the PCI devices survive, so the netdevs can
-    be recreated by removing and rescanning the virtio PCI functions.
-
-    Recovery is conservative: it only touches PCI functions that are
-    bound to the virtio_net driver and have no network device, and only
-    when a configured switch interface is actually missing.
-
-    :param config: SrlinuxConfig instance with switch configuration
-    """
-    if_base, start_num = parse_interface_name(config.switch_interface_start)
-    expected = [
-        f"{if_base}{start_num + i}" for i in range(config.switch_interface_count)
-    ]
-    missing = [ifname for ifname in expected if not interface_exists(ifname)]
-    if not missing:
-        return
-
-    LOG.warning(f"Switch interfaces missing from the host: {missing}")
-
-    lost_nics = find_lost_virtio_nics()
-    if not lost_nics:
-        LOG.warning(
-            "No lost virtio NICs found for PCI recovery; missing interfaces "
-            "cannot be recreated automatically"
-        )
-        return
-
-    LOG.warning(f"Recreating lost virtio NICs via PCI remove+rescan: {lost_nics}")
-    for addr in lost_nics:
-        try:
-            with open(f"/sys/bus/pci/devices/{addr}/remove", "w") as f:
-                f.write("1")
-        except OSError as e:
-            LOG.error(f"Failed to remove PCI device {addr}: {e}")
-            return
-
-    try:
-        with open("/sys/bus/pci/rescan", "w") as f:
-            f.write("1")
-    except OSError as e:
-        LOG.error(f"Failed to trigger PCI rescan: {e}")
-        return
-
-    still_missing = wait_for_interfaces(missing)
-    if still_missing:
-        LOG.warning(
-            f"PCI rescan did not restore: {still_missing}; check 'ip link' "
-            "(recreated devices may have taken other names)"
-        )
-    else:
-        LOG.info(f"PCI recovery restored the missing interfaces: {missing}")
+    for i in range(config.switch_interface_count):
+        run_command(["ip", "link", "del", f"{BRIDGE_PREFIX}-{i}"], check=False)
+        run_command(["ip", "link", "del", f"{VETH_HOST_PREFIX}-{i}"], check=False)
+    if had_netns:
+        LOG.info(f"Removed netns {NETNS_NAME} and host bridges from a " "previous run")
 
 
 def write_topology_file(config: SrlinuxConfig) -> None:
@@ -530,7 +358,14 @@ def write_topology_file(config: SrlinuxConfig) -> None:
 
 
 def setup_netns(config: SrlinuxConfig) -> bool:
-    """Create the network namespace and move host interfaces into it.
+    """Create the namespace and the bridge/veth interface plumbing.
+
+    Each switch port is a Linux bridge on the host with the physical
+    NIC and the host end of a veth pair as members; the namespace end
+    of the veth carries the SR Linux interface name. The physical NICs
+    stay on the host: SR Linux's XDP datapath forwards between the
+    veths while the kernel bridges between the veths and the physical
+    network.
 
     :param config: SrlinuxConfig instance with switch configuration
     :returns: True if the setup succeeded, False otherwise
@@ -538,22 +373,50 @@ def setup_netns(config: SrlinuxConfig) -> bool:
     LOG.info(f"Creating network namespace {NETNS_NAME}")
     run_command(["ip", "netns", "add", NETNS_NAME])
 
+    # Container runtimes always bring the loopback up in a new
+    # namespace; a named namespace created with `ip netns add` starts
+    # with lo DOWN. SR Linux's internal IPC (notably between the XDP
+    # line-card forwarding complex and the management plane) uses the
+    # loopback, and without it the datapath receives frames but never
+    # forwards them: no MAC learning, no egress traffic.
+    run_command(["ip", "-n", NETNS_NAME, "link", "set", "dev", "lo", "up"])
+
     if_base, start_num = parse_interface_name(config.switch_interface_start)
 
     for i in range(config.switch_interface_count):
         host_if = f"{if_base}{start_num + i}"
-        ns_if = f"eth{i}"
+        bridge = f"{BRIDGE_PREFIX}-{i}"
+        veth_host = f"{VETH_HOST_PREFIX}-{i}"
+        veth_peer = f"{VETH_PEER_PREFIX}-{i}"
+        # The first interface is the management interface (SR Linux
+        # renames eth0 to mgmt0); the rest must follow the e1-<port>
+        # naming that SR Linux enumerates data-plane interfaces by.
+        ns_if = "eth0" if i == 0 else f"e1-{i}"
 
-        if not interface_exists(host_if):
-            LOG.warning(f"Host interface {host_if} not found, skipping")
-            continue
-
-        LOG.info(f"Moving {host_if} to netns {NETNS_NAME} as {ns_if}...")
-        run_command(["ip", "link", "set", "dev", host_if, "netns", NETNS_NAME])
+        LOG.info(f"Wiring {host_if} to netns {NETNS_NAME} as {ns_if} " f"via {bridge}")
+        run_command(["ip", "link", "add", bridge, "type", "bridge"])
+        run_command(["ip", "link", "set", "dev", bridge, "mtu", str(VETH_MTU), "up"])
         run_command(
-            ["ip", "-n", NETNS_NAME, "link", "set", "dev", host_if, "name", ns_if]
+            ["ip", "link", "add", veth_host, "type", "veth", "peer", "name", veth_peer]
+        )
+        for end in (veth_host, veth_peer):
+            run_command(["ip", "link", "set", "dev", end, "mtu", str(VETH_MTU)])
+        run_command(["ip", "link", "set", "dev", veth_host, "master", bridge])
+        run_command(["ip", "link", "set", "dev", veth_host, "up"])
+        run_command(["ip", "link", "set", "dev", veth_peer, "netns", NETNS_NAME])
+        run_command(
+            ["ip", "-n", NETNS_NAME, "link", "set", "dev", veth_peer, "name", ns_if]
         )
         run_command(["ip", "-n", NETNS_NAME, "link", "set", "dev", ns_if, "up"])
+
+        if interface_exists(host_if):
+            run_command(["ip", "link", "set", "dev", host_if, "master", bridge])
+            run_command(["ip", "link", "set", "dev", host_if, "up"])
+        else:
+            LOG.warning(
+                f"Host interface {host_if} not found, {ns_if} will have no "
+                "physical link"
+            )
 
     LOG.info(f"Interfaces in netns {NETNS_NAME}:")
     result = run_command(["ip", "-n", NETNS_NAME, "link", "show"], check=False)
@@ -824,23 +687,6 @@ def apply_startup_config(config_path: str) -> bool:
     return True
 
 
-def count_data_interfaces(config: SrlinuxConfig) -> int:
-    """Count the host switch interfaces that actually exist.
-
-    :param config: SrlinuxConfig instance with switch configuration
-    :returns: Number of existing host interfaces minus the first one
-        (the switch management interface)
-    """
-    if_base, start_num = parse_interface_name(config.switch_interface_start)
-
-    existing = 0
-    for i in range(config.switch_interface_count):
-        if interface_exists(f"{if_base}{start_num + i}"):
-            existing += 1
-
-    return max(existing - 1, 0)
-
-
 def load_config(strict: bool = True) -> Optional[SrlinuxConfig]:
     """Load configuration, falling back to defaults when not strict.
 
@@ -860,17 +706,16 @@ def load_config(strict: bool = True) -> Optional[SrlinuxConfig]:
 
 
 def stop_switch(config: SrlinuxConfig) -> None:
-    """Stop the container and return the interfaces to the host.
+    """Stop the container and remove the interface plumbing.
 
-    The stop sends SIGTERM and allows sr_linux up to 30 seconds to shut
-    down (which may return the management interface from its internal
-    srbase-mgmt namespace to the switch namespace). The namespace is
-    then cleaned up, keeping it when interfaces could not be returned.
+    The stop sends SIGTERM and allows sr_linux up to 30 seconds to
+    shut down. The namespace and the host bridges are removed
+    afterwards; the physical NICs stay on the host, so teardown is
+    always safe.
 
     :param config: SrlinuxConfig instance with switch configuration
     """
-    was_running = container_running()
-    if was_running:
+    if container_running():
         LOG.info("Stopping SR Linux container...")
     # Attempt the stop even when the container does not appear running,
     # to cover a container stuck in another lifecycle state.
@@ -878,23 +723,9 @@ def stop_switch(config: SrlinuxConfig) -> None:
 
     cleanup_netns(config)
 
-    if_base, start_num = parse_interface_name(config.switch_interface_start)
-    for i in range(config.switch_interface_count):
-        host_if = f"{if_base}{start_num + i}"
-        if not interface_exists(host_if):
-            LOG.warning(
-                f"Host interface {host_if} was not returned to the host; "
-                "it was likely destroyed with the SR Linux internal "
-                "srbase-mgmt namespace and will be recovered via PCI "
-                "rescan on the next start"
-            )
-
 
 def stop_main() -> int:
-    """Stop the SR Linux switch and return the NICs to the host.
-
-    Deleting the network namespace destroys the interfaces that were
-    moved into it, so they must be returned to the host first.
+    """Stop the SR Linux switch and remove the interface plumbing.
 
     :returns: Exit code (0 for success, 1 for failure)
     """
@@ -912,12 +743,9 @@ def stop_main() -> int:
 def fail_switch_start(config: SrlinuxConfig, message: str) -> int:
     """Tear down a partially started switch and report a start failure.
 
-    When the container is left running and the service fails, systemd
-    restarts it by stopping and removing the container from ExecStartPre
-    without a graceful shutdown. That destroys the SR Linux internal
-    namespaces together with the interfaces that were moved into them
-    (mgmt0 lives in srbase-mgmt). To avoid this, stop the switch
-    gracefully here before returning the failure.
+    Stopping the switch here leaves a clean state (container stopped,
+    plumbing removed) so a systemd restart begins from scratch instead
+    of finding a half-started switch.
 
     :param config: SrlinuxConfig instance with switch configuration
     :param message: Failure description to log
@@ -933,9 +761,9 @@ def fail_switch_start(config: SrlinuxConfig, message: str) -> int:
 def start_main() -> int:
     """Start the SR Linux switch.
 
-    Recovers a previously interrupted start, creates the network
-    namespace, moves the switch interfaces into it, starts the SR Linux
-    container and applies the startup configuration.
+    Removes any leftover plumbing, creates the namespace and the
+    bridge/veth interface plumbing, starts the SR Linux container and
+    applies the startup configuration.
 
     :returns: Exit code (0 for success, 1 for failure)
     """
@@ -946,22 +774,17 @@ def start_main() -> int:
         return 1
     config.log_config()
 
-    # Recover from a previous interrupted start so restarts are safe
+    # Remove plumbing left over by a previous run so restarts are safe
     cleanup_netns(config)
-
-    # Recreate switch NICs that were destroyed with the SR Linux
-    # internal namespaces by an abrupt container stop
-    recover_lost_interfaces(config)
 
     if not interface_exists(config.switch_interface_start):
         LOG.error(
             f"Switch management interface {config.switch_interface_start} "
-            "does not exist and could not be recovered; refusing to start "
-            "without it"
+            "does not exist; refusing to start without it"
         )
         return 1
 
-    data_interface_count = count_data_interfaces(config)
+    data_interface_count = config.switch_interface_count - 1
     LOG.info(f"Dataplane interfaces: {data_interface_count}")
 
     os.makedirs(BASE_DIR, exist_ok=True)
@@ -975,9 +798,12 @@ def start_main() -> int:
         LOG.error(f"Failed to write topology file: {e}")
         return 1
 
-    if not setup_netns(config):
-        LOG.error("Failed to set up network namespace")
-        return 1
+    try:
+        if not setup_netns(config):
+            LOG.error("Failed to set up network namespace")
+            return 1
+    except subprocess.CalledProcessError as e:
+        return fail_switch_start(config, f"Failed to set up network namespace: {e}")
 
     if not start_container(config, data_interface_count):
         return fail_switch_start(config, "Failed to start SR Linux container")

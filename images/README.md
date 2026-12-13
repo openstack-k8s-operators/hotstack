@@ -559,7 +559,7 @@ make clean
    The Nokia SR Linux container image is freely available, so the build
    pulls `ghcr.io/nokia/srlinux:latest` from the public registry
    (override with `SRLINUX_VERSION`, e.g.
-   `make srlinux SRLINUX_VERSION=25.7.2`). The build host must have
+   `make srlinux SRLINUX_VERSION=26.7.2`). The build host must have
    podman and network access to ghcr.io. This will create a Python
    virtual environment, install diskimage-builder, build the image
    using the configuration from `dib/srlinux-image.yaml`, and keep it
