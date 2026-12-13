@@ -55,16 +55,19 @@ info from state system ssh-server
 
 ### Switch Host Interfaces
 
-The data-plane interfaces are moved into the `srl` network namespace and
-appear inside the container as `eth0` (mgmt0) and `eth1..ethN`
-(ethernet-1/N). Inspect them from the host:
+The switch ports are wired through per-port Linux bridges on the host:
+each bridge joins the physical NIC with the host end of a veth pair,
+whose namespace end carries the SR Linux interface name (`eth0`,
+renamed `mgmt0` by SR Linux, and `e1-1..e1-N` for `ethernet-1/N`; SR
+Linux enumerates data-plane netdevs by this name pattern). Inspect the
+plumbing from the host:
 
 ```bash
-# Interfaces inside the switch namespace
-sudo ip netns exec srl ip link
+# veth ends inside the switch namespace
+sudo ip netns exec srl ip -br link
 
-# On a stopped switch the interfaces are back on the host
-ip link show
+# host bridges and the physical NICs enslaved to them
+ip -br link | grep -E "eth[0-9]|hs-srl"
 ```
 
 ### Devstack VLAN Interfaces
@@ -73,6 +76,33 @@ ip link show
 # Check trunk and bridge interfaces
 ip link show | grep -E "trunk0|br-ex"
 ```
+
+## Switch Ports Report Lower-Layer-Down
+
+Ironic nodes fail with `No route to host` and the devstack trunk
+carries no data-plane traffic, while the switch is reachable and its
+configuration looks correct:
+
+```
+ethernet-1/1 is down, reason lower-layer-down
+```
+
+and `info from state interface ethernet-1/1 statistics` returns no
+output at all. The management interface is not affected (it runs on
+the plain Linux stack, outside the dataplane).
+
+This is the fingerprint of data-plane netdevs that SR Linux never
+adopted. SR Linux enumerates data-plane interfaces by the `e1-<port>`
+name pattern; `start-srlinux` applies the names when it creates the
+veth data-plane interfaces. Verify the plumbing and the service log:
+
+```bash
+sudo ip netns exec srl ip -br link    # expect mgmt0 and e1-1..e1-N
+sudo journalctl -u srlinux.service | grep -i wiring
+```
+
+Also confirm the SSSE3 CPU instruction set is available to the switch
+VM (`grep -c ssse3 /proc/cpuinfo`), which the XDP datapath requires.
 
 ## NETCONF Troubleshooting
 
@@ -93,8 +123,9 @@ sudo journalctl -u devstack@q-svc -f | grep -i generic
 ## Capture Network Traffic
 
 ```bash
-# On the switch host, capture inside the switch namespace
-sudo ip netns exec srl tcpdump -i eth1 -evnn
+# On the switch host, capture on a physical NIC or its host bridge
+sudo tcpdump -i eth2 -evnn
+sudo tcpdump -i hs-srl-br-1 -evnn
 
 # On devstack, watch traffic on the trunk
 sudo tcpdump -i trunk0 -evnn vlan 103
@@ -103,22 +134,10 @@ sudo tcpdump -i trunk0 -evnn vlan 103
 ## Restarting the Switch
 
 The `srlinux.service` unit is safe to restart. Stopping it stops the
-container gracefully (30 second SIGTERM window), returns the interfaces
-from the switch network namespace back to the host, and only deletes
-the namespace when nothing is left in it:
+container gracefully (30 second SIGTERM window) and removes the
+network namespace and the host bridges; the physical NICs stay on the
+host and all plumbing is software, recreated on the next start:
 
 ```bash
 sudo systemctl restart srlinux.service
-```
-
-SR Linux keeps its management interface in an internal `srbase-mgmt`
-network namespace (and one namespace per network-instance). Interfaces
-that were inside such a namespace when the container died abruptly are
-destroyed with it. The `start-srlinux` script recreates lost switch
-NICs on the next start by removing and rescanning their virtio PCI
-functions, so the switch recovers without a host reboot. Watch for
-`PCI recovery restored the missing interfaces` in the service log:
-
-```bash
-sudo journalctl -u srlinux.service | grep -i -E "recovered|rescan|missing"
 ```

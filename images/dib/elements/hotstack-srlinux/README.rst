@@ -4,16 +4,21 @@ hotstack-srlinux
 
 This element creates a CentOS 10 Stream image that runs Nokia SR Linux
 (Nokia SR Linux container image for the 7220 IXR data center routers) in
-a privileged Podman container. SR Linux requires all dataplane
-interfaces to be present in the container network namespace before its
-``sr_linux`` process starts, so the startup script places the switch
-data interfaces in a named network namespace and starts the container
-sharing that namespace:
+a privileged Podman container. SR Linux's emulated datapath (XDP)
+forwards traffic between veth interfaces only, so the startup script
+keeps the physical NICs on the host and wires each switch port through
+a per-port Linux bridge joined to a veth pair; the container shares the
+namespace that holds the veth ends:
 
-- Host ``eth1`` -> Namespace ``eth0`` = SR Linux ``mgmt0``
-- Host ``eth2`` -> Namespace ``eth1`` = SR Linux ``ethernet-1/1``
-- Host ``eth3`` -> Namespace ``eth2`` = SR Linux ``ethernet-1/2``
-- Host ``eth4`` -> Namespace ``eth3`` = SR Linux ``ethernet-1/3``
+- Host ``eth1`` -> bridge ``hs-srl-br-0`` -> veth -> Namespace ``eth0`` = SR Linux ``mgmt0``
+- Host ``eth2`` -> bridge ``hs-srl-br-1`` -> veth -> Namespace ``e1-1`` = SR Linux ``ethernet-1/1``
+- Host ``eth3`` -> bridge ``hs-srl-br-2`` -> veth -> Namespace ``e1-2`` = SR Linux ``ethernet-1/2``
+- Host ``eth4`` -> bridge ``hs-srl-br-3`` -> veth -> Namespace ``e1-3`` = SR Linux ``ethernet-1/3``
+
+SR Linux enumerates data-plane netdevs by the ``e1-<port>`` name
+pattern, so the names above are required for the switch to adopt the
+interfaces; the management interface is adopted from ``eth0`` and
+renamed to ``mgmt0`` by SR Linux itself.
 
 The SR Linux container image is freely available at
 ``ghcr.io/nokia/srlinux``. It runs without a license, emulating the
@@ -46,8 +51,8 @@ The image includes:
   container image archive, ``srlinux.service`` to manage the switch
   lifecycle)
 - Python startup script (``start-srlinux``) that creates the SR Linux
-  network namespace, moves host interfaces into it, generates the
-  chassis topology file, starts the container, waits for the
+  network namespace and the bridge/veth interface plumbing, generates
+  the chassis topology file, starts the container, waits for the
   management server and applies the startup configuration
 - Default minimal startup configuration enabling NETCONF (port 830,
   ``mgmt`` network instance), the OpenConfig data models and automatic
@@ -111,31 +116,15 @@ openconfig`` configuration at all (the paths are guarded by the
 probe output, pin ``SRLINUX_VERSION`` to a release where the paths
 exist.
 
-Lifecycle and interface recovery
-================================
+Lifecycle
+=========
 
-SR Linux moves interfaces out of the container network namespace into
-its own internal network namespaces: the management interface
-(``mgmt0``) into ``srbase-mgmt``, and interfaces assigned to a
-network-instance into a per-instance namespace. When the container
-dies abruptly, those namespaces are destroyed and the interfaces
-inside them are destroyed with them.
-
-To keep the switch host recoverable:
-
-- Failures after the container has started tear the switch down
-  gracefully (``podman stop`` with a 30 second SIGTERM window) and
-  return the interfaces to the host before the service reports the
-  failure, so systemd restarts never hard-kill a running container.
-- On every start the script recreates switch NICs that were lost:
-  on a virtualized host the virtio PCI functions survive, so removing
-  and rescanning the lost functions (only PCI functions bound to
-  virtio_net without a network device are touched) re-probes the
-  netdevs with their original MAC addresses.
-- The script refuses to start when the switch management interface
-  (the first interface of the configured range) is missing and could
-  not be recovered, so the mgmt0 role can never silently end up on a
-  data-port NIC.
+The physical NICs never leave the host and the bridge/veth plumbing is
+pure software, so the switch lifecycle is restart-safe by construction:
+stopping the switch removes the container, the network namespace and
+the host bridges, and the next start recreates the plumbing. A failed
+start tears the switch down gracefully so a systemd restart begins
+from a clean state.
 
 Troubleshooting
 ===============
@@ -151,13 +140,11 @@ Check the SR Linux container::
   podman logs srl
   podman exec -it srl sr_cli
 
-Check the network namespace and interface moves::
+Check the interface plumbing::
 
   ip netns exec srl ip link
+  ip link | grep hs-srl
 
 The ``srlinux.service`` unit is safe to restart: stopping it stops the
-container gracefully, returns the interfaces that are still in the
-switch network namespace to the host, and only deletes the namespace
-when nothing is left in it. Interfaces that were inside the SR Linux
-internal namespaces when the container died are recreated from their
-virtio PCI functions on the next start.
+container gracefully and removes the namespace and the host bridges;
+all plumbing is software and is recreated on the next start.
