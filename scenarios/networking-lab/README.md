@@ -15,14 +15,14 @@ See [devstack-nxsw-vxlan/README.md](devstack-nxsw-vxlan/README.md) for detailed 
 
 ## Managing POAP Scripts
 
-All POAP scripts (`*-poap.py`) in networking lab scenarios include md5sum validation. Use the `manage-poap-md5sums.sh` script to automatically update md5sums after modifying any POAP scripts:
+All POAP scripts (`*poap.py`) in networking lab scenarios include md5sum validation. Use the `manage-poap-md5sums.sh` script to automatically update md5sums after modifying any POAP scripts:
 
 ```bash
 ./scenarios/networking-lab/manage-poap-md5sums.sh
 ```
 
 This script:
-- Finds all `*-poap.py` files in networking-lab scenarios
+- Finds all `*poap.py` files in networking-lab scenarios
 - Removes old md5sum lines
 - Calculates and adds new md5sum lines
 - Runs automatically via pre-commit hooks
@@ -36,7 +36,7 @@ When adding new networking lab scenarios:
 4. Document network topology with diagrams (SVG preferred)
 5. Provide example configurations and validation steps
 6. Include troubleshooting guidance
-7. If using POAP scripts, name them `*-poap.py` for automatic md5sum management
+7. If using POAP scripts, name them `*poap.py` for automatic md5sum management
 
 ## Related Documentation
 

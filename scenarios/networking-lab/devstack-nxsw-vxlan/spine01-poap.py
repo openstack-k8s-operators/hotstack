@@ -1,5 +1,5 @@
 #!/bin/env python3
-# md5sum="b8d7ee75fee55dc65e32d30e50fcd332"
+# md5sum="43a14112cf07efe03b2e34a63d854241"
 
 # If any changes are made to this script, please run the below command
 # in bash shell to update the above md5sum. This is used for integrity check.
@@ -97,11 +97,6 @@ class POAPHandler:
         self.validate_opts()
 
     @property
-    def dest_path(self):
-        """Normalized destination path without trailing slashes"""
-        return self.opts["dest_path"].rstrip("/")
-
-    @property
     def cfg_path(self):
         """Normalized config path without trailing slashes"""
         return self.opts["cfg_path"].rstrip("/")
@@ -165,9 +160,6 @@ class POAPHandler:
         if msg:
             self._log(msg)
 
-        # Destination config
-        self.cleanup_file_from_option("dest_cfg")
-
         # Log file will be closed by context manager
         exit(1)
 
@@ -200,41 +192,6 @@ class POAPHandler:
         syslog.syslog(9, info)
         if self.log_file_handler is not None:
             print(info, file=self.log_file_handler, flush=True)
-
-    def remove_file(self, filename):
-        """Removes a file if it exists and it's not a directory.
-
-        :param filename: The file to remove
-        """
-        if os.path.isfile(filename):
-            try:
-                os.remove(filename)
-            except (IOError, OSError) as e:
-                self._log("Failed to remove %s: %s" % (filename, str(e)))
-
-    def cleanup_file_from_option(self, option, bootflash_root=False):
-        """Removes a file indicated by the option in the POAP opts and removes it if it exists.
-
-        Handle the cases where the variable is unused or not set yet.
-
-        :param option: The option to remove
-        :param bootflash_root: Whether to remove the file from the bootflash root
-        """
-        try:
-            filename = self.opts[option]
-            if filename is None:
-                return  # Nothing to clean up
-
-            if bootflash_root:
-                path = "/bootflash"
-            else:
-                path = self.dest_path
-
-            self.remove_file(os.path.join(path, filename))
-            self.remove_file(os.path.join(path, "%s.tmp" % filename))
-        except KeyError:
-            # Option doesn't exist, nothing to clean up
-            pass
 
     def sigterm_handler(self, signum, stack):
         """
