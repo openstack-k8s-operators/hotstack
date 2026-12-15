@@ -355,12 +355,10 @@ Baremetal Host.
 - **bmhX**
   - **Type**: OS::Nova::Server
   - **Purpose**: Creates a Nova server for the Baremetal Host using the
-    specified flavor and block devices. The block devices include a root disk
-    and a CD-ROM device, with the root disk using the image specified in the
-    `image` property of the `bmh_params` dictionary and the CD-ROM device
-    using the image specified in the `cd_image` property of the `bmh_params`
-    dictionary. The server connects to the respective networks through the
-    trunk port and the `bmhX-ctlplane-trunk-parent-port` Neutron port.
+    specified flavor and the image specified in the `image` property of the
+    `bmh_params` dictionary. The server connects to the respective networks
+    through the trunk port and the `bmhX-ctlplane-trunk-parent-port` Neutron
+    port.
 
 ### Heat Template Resources for Ironic Nodes in HotStack Scenarios
 
@@ -376,12 +374,9 @@ resources include Neutron ports and Nova servers for the Ironic nodes.
 - **ironicX**
   - **Type**: OS::Nova::Server
   - **Purpose**: Creates Nova server for the Ironic node using the specified
-    flavor and block devices. The block devices include a root disk and a
-    CD-ROM device, with the root disk using the image specified in the `image`
-    property of the `ironic_params` dictionary and the CD-ROM device using the
-    image specified in the `cd_image` property of the `ironic_params`
-    dictionary. The server connect to the respective networks through the
-    Neutron port.
+    flavor and the image specified in the `image` property of the
+    `ironic_params` dictionary. The server connect to the respective networks
+    through the Neutron port.
 
 ## Heat Template Output Values in HotStack Scenarios
 
