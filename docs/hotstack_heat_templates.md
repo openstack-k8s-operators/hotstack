@@ -396,6 +396,17 @@ configure and manage the infrastructure deployed by heat on Openstack.
     which is a tool for interacting with RedFish-enabled virtual BMCs.
   - **Value**: The UUIDs of instances intended for virtual BMCs management.
 
+- **ironic_boot_interface**
+  - **Description**: The Ironic boot interface configured for the RedFish
+    nodes.
+  - **Value**: The boot interface, `redfish-virtual-media` for virtual media
+    boot.
+
+- **sushy_tools_vmedia_type**
+  - **Description**: The sushy-tools virtual media implementation type.
+  - **Value**: The virtual media implementation, `rescue` for rescue-based
+    virtual media.
+
 - **ocp_install_config**
   - **Description**: The OCP install-config.yaml file, which is used to
     configure the OCP cluster during installation.
