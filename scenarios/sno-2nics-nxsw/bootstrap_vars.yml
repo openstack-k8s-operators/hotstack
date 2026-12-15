@@ -49,6 +49,8 @@ stack_parameters:
     flavor: hotstack.large
   ironic_params:
     image: CentOS-Stream-GenericCloud-9
+    # Unused with rescue-based vmedia; part of the common parameter
+    # set, see the NOTE at cdrom_disk_bus in heat_template.yaml.
     cd_image: sushy-tools-blank-image
     flavor: hotstack.medium
 

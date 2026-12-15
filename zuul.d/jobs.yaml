@@ -45,6 +45,9 @@
         }}
       hotstack_overrides:
         stack_parameters:
+          # Consumed by scenarios that still use volume-based vmedia
+          # cdrom mappings (e.g. compact-4-bm, devstack-nxsw-vxlan,
+          # devstack-sonic-vxlan); accepted and ignored by the rest.
           cdrom_disk_bus: sata
           ocp_master_params:
             image: ipxe-rescue-uefi
