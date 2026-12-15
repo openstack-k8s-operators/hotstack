@@ -20,16 +20,38 @@ if [ "${DIB_DEBUG_TRACE:-0}" -gt 0 ]; then
     set -x
 fi
 
-SONIC_VERSION=$(echo "${DIB_SONIC_IMAGE:-}" \
-    | xargs basename 2>/dev/null \
-    | sed -n 's/docker-sonic-vs-\?\(.*\)\.gz/\1/p')
+# In branch mode the images were downloaded by 09-download-sonic-images
+# and the resolved paths are handed over through sonic-download.env.
+if [ -f "${TMP_HOOKS_PATH}/sonic-download.env" ]; then
+    # shellcheck disable=SC1091
+    . "${TMP_HOOKS_PATH}/sonic-download.env"
+fi
+
+SONIC_IMAGE="${DIB_SONIC_IMAGE:-${SONIC_DOWNLOAD_VS:-}}"
+
+if [ -z "${SONIC_IMAGE}" ]; then
+    echo "ERROR: DIB_SONIC_IMAGE environment variable is not set"
+    echo "ERROR: Please provide the path to the SONiC docker image file"
+    echo "ERROR: Example: DIB_SONIC_IMAGE=/path/to/docker-sonic-vs.gz"
+    exit 1
+fi
+
+# In branch mode the version was resolved by the download hook;
+# otherwise derive it from the image file name.
+if [ -n "${SONIC_DOWNLOAD_VERSION:-}" ]; then
+    SONIC_VERSION="${SONIC_DOWNLOAD_VERSION}"
+else
+    SONIC_VERSION=$(echo "${SONIC_IMAGE}" \
+        | xargs basename 2>/dev/null \
+        | sed -n 's/docker-sonic-vs-\?\(.*\)\.gz/\1/p')
+fi
 
 if [ -z "${SONIC_VERSION}" ]; then
     SONIC_VERSION="latest"
 fi
 
 echo "INFO: Loading base SONiC-VS image on build host (version: ${SONIC_VERSION})"
-podman load -i "${DIB_SONIC_IMAGE}"
+podman load -i "${SONIC_IMAGE}"
 
 echo "INFO: Building custom SONiC-VS image with SSH access"
 # Create temporary directory for build context

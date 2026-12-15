@@ -1,0 +1,75 @@
+#!/bin/bash
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+set -eu -o pipefail
+
+if [ "${DIB_DEBUG_TRACE:-0}" -gt 0 ]; then
+    set -x
+fi
+
+MGMT_ROOTFS_PATH="/tmp/in_target.d/mgmt-framework-rootfs.tar"
+
+if [ ! -f "${MGMT_ROOTFS_PATH}" ]; then
+    echo "ERROR: Management framework rootfs not found in build directory: ${MGMT_ROOTFS_PATH}"
+    echo "ERROR: This should have been built by extra-data.d/12-build-mgmt-framework-rootfs"
+    exit 1
+fi
+
+echo "INFO: Extracting management framework rootfs to /var/lib/machines/sonic-mgmt"
+mkdir -p /var/lib/machines/sonic-mgmt
+tar -C /var/lib/machines/sonic-mgmt -xf "${MGMT_ROOTFS_PATH}"
+
+# Sanity check that the extracted rootfs provides the RESTCONF server.
+for binary in \
+    /var/lib/machines/sonic-mgmt/usr/sbin/rest_server \
+    /var/lib/machines/sonic-mgmt/usr/bin/rest-server.sh \
+    /var/lib/machines/sonic-mgmt/usr/share/sonic/templates/mgmt_vars.j2; do
+    if [ ! -f "${binary}" ]; then
+        echo "ERROR: ${binary} not found in the management framework rootfs"
+        echo "ERROR: Check that SONIC_MGMT_FRAMEWORK_IMAGE comes from a SONiC build"
+        exit 1
+    fi
+done
+
+# The chassis database instance references redis_chassis.server; the
+# SONiC rootfs adds the same entry to its own /etc/hosts at boot.
+echo "10.8.1.200 redis_chassis.server" >> /var/lib/machines/sonic-mgmt/etc/hosts
+
+echo "INFO: Generating database config for the management framework"
+mkdir -p /var/lib/sonic-mgmt
+# The SONiC database config points redis at the unix socket in the
+# SONiC container's tmpfs /run, which is not reachable from the
+# sidecar. Strip the unix_socket_path entries so both translib (the
+# RESTCONF server) and sonic-cfggen connect to redis over TCP loopback
+# through the shared sonic-ns network namespace instead.
+python3 - <<'EOF'
+import json
+
+src = "/var/lib/machines/sonic/etc/default/sonic-db/database_config.json"
+dst = "/var/lib/sonic-mgmt/database_config.json"
+
+with open(src) as f:
+    config = json.load(f)
+
+for instance in config.get("INSTANCES", {}).values():
+    instance.pop("unix_socket_path", None)
+
+with open(dst, "w") as f:
+    json.dump(config, f, indent=4)
+    f.write("\n")
+EOF
+
+echo "INFO: Management framework rootfs installed successfully"

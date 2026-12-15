@@ -1,0 +1,50 @@
+#!/bin/bash
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+# Wait for the SONiC redis instance to answer PING over TCP loopback in
+# the persistent sonic-ns network namespace. Used as ExecStartPre of
+# sonic-mgmt.service so the management framework sidecar starts against
+# an initialized database. The container's own supervisord would restart
+# the RESTCONF server until redis is up, this makes startup clean.
+
+set -euo pipefail
+
+NETNS="/var/run/netns/sonic-ns"
+TIMEOUT=300
+ELAPSED=0
+
+echo "INFO: Waiting for redis in ${NETNS} (up to ${TIMEOUT}s)"
+
+# Connection refused while redis is not up yet is the expected state
+# during boot, so the retry attempts run quietly; only the timeout is
+# an error. The single-quoted script runs inside the namespace shell;
+# its variables are expanded there, not in this script.
+# shellcheck disable=SC2016
+until nsenter --net="${NETNS}" bash -c '
+        exec 3<>/dev/tcp/127.0.0.1/6379 || exit 1
+        printf "PING\r\n" >&3
+        read -r -t 5 response <&3
+        [[ "${response}" == *PONG* ]]
+    ' 2>/dev/null; do
+    if [ "${ELAPSED}" -ge "${TIMEOUT}" ]; then
+        echo "ERROR: redis did not respond in ${NETNS} within ${TIMEOUT}s"
+        exit 1
+    fi
+    sleep 5
+    ELAPSED=$((ELAPSED + 5))
+done
+
+echo "INFO: redis is up in ${NETNS}"

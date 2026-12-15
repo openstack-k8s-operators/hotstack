@@ -28,9 +28,21 @@ if [ ! -f "${SONIC_ROOTFS_PATH}" ]; then
     exit 1
 fi
 
-SONIC_VERSION=$(echo "${DIB_SONIC_IMAGE:-}" \
-    | xargs basename 2>/dev/null \
-    | sed -n 's/docker-sonic-vs-\?\(.*\)\.gz/\1/p')
+# In branch mode the resolved version is handed over through
+# sonic-download.env (copied by DIB from TMP_HOOKS_PATH into
+# /tmp/in_target.d); otherwise derive it from the image file name.
+if [ -f "/tmp/in_target.d/sonic-download.env" ]; then
+    # shellcheck disable=SC1091
+    . /tmp/in_target.d/sonic-download.env
+fi
+
+if [ -n "${SONIC_DOWNLOAD_VERSION:-}" ]; then
+    SONIC_VERSION="${SONIC_DOWNLOAD_VERSION}"
+else
+    SONIC_VERSION=$(echo "${DIB_SONIC_IMAGE:-}" \
+        | xargs basename 2>/dev/null \
+        | sed -n 's/docker-sonic-vs-\?\(.*\)\.gz/\1/p')
+fi
 
 if [ -z "${SONIC_VERSION}" ]; then
     SONIC_VERSION="latest"

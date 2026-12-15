@@ -25,3 +25,9 @@ echo "INFO: Enabling SONiC systemd service..."
 systemctl enable sonic.service
 
 echo "INFO: SONiC service enabled successfully"
+
+echo "INFO: Enabling SONiC management framework service..."
+
+systemctl enable sonic-mgmt.service
+
+echo "INFO: SONiC management framework service enabled successfully"

@@ -417,12 +417,27 @@ make clean
 1. Build the SONiC image (using diskimage-builder):
 
    ```shell
-   make sonic
+   make sonic SONIC_BRANCH=202611
    ```
 
-   This will create a Python virtual environment, install diskimage-builder,
-   build the image using the configuration from `dib/sonic-image.yaml`, and
-   keep it in qcow2 format (default).
+   This creates a Python virtual environment, installs
+   diskimage-builder and builds the image using the configuration from
+   `dib/sonic-vs-image.yaml`. The two SONiC docker image archives are
+   fetched during the build from the latest successful build of the
+   branch through the SONiC artifacts API (cached under
+   `.sonic-build/cache/sonic-downloads/`); any release branch or
+   `master` works, and the two images always come from the same build.
+   An image-builder can also invoke `diskimage-builder` directly by
+   setting `DIB_SONIC_BRANCH` — see
+   `dib/elements/hotstack-sonic-vs/README.rst` for details.
+
+   Alternatively provide the two image files explicitly (they must come
+   from the same SONiC build):
+
+   ```shell
+   make sonic SONIC_DOCKER_IMAGE=/path/to/docker-sonic-vs.gz \
+        SONIC_MGMT_FRAMEWORK_IMAGE=/path/to/docker-sonic-mgmt-framework.gz
+   ```
 
 2. Upload the SONiC image to Glance:
 
