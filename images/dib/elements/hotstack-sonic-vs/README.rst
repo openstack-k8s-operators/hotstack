@@ -11,7 +11,74 @@ Environment Variables
 
 DIB_SONIC_IMAGE
   Path to the SONiC docker image file (e.g., docker-sonic-vs.gz).
-  This is required and must be provided when building the image.
+  Required unless DIB_SONIC_BRANCH is set.
+
+DIB_SONIC_MGMT_FRAMEWORK_IMAGE
+  Path to the SONiC management framework docker image file
+  (e.g., docker-sonic-mgmt-framework.gz). Required unless
+  DIB_SONIC_BRANCH is set. The RESTCONF server of the management
+  framework runs as a systemd-nspawn sidecar container, see
+  `Management Framework Sidecar (RESTCONF)`_ below.
+
+DIB_SONIC_BRANCH
+  SONiC branch (e.g. ``202611``, ``master``) to fetch both images
+  from during the build. When set, the latest successful build of the
+  branch is downloaded through the SONiC artifacts API (see
+  `Obtaining the SONiC Images`_ below) and
+  DIB_SONIC_IMAGE/DIB_SONIC_MGMT_FRAMEWORK_IMAGE must not be set.
+
+DIB_SONIC_DOWNLOAD_CACHE
+  Cache directory for the images downloaded for DIB_SONIC_BRANCH,
+  defaults to ``${DIB_IMAGE_CACHE}/sonic-downloads``.
+
+Obtaining the SONiC Images
+==========================
+
+docker-sonic-vs.gz and docker-sonic-mgmt-framework.gz must come from
+the same SONiC build. The easiest way is to let the build fetch them
+by branch, either through the Makefile wrapper::
+
+  make sonic SONIC_BRANCH=202611
+
+or directly with diskimage-builder by setting DIB_SONIC_BRANCH::
+
+  DIB_SONIC_BRANCH=202611 diskimage-builder dib/sonic-vs-image.yaml
+
+Both resolve the latest successful build of the branch through the
+SONiC artifacts API and download the two files from that single build
+into ``${DIB_IMAGE_CACHE}/sonic-downloads/<branch>/<build-id>/`` (the
+make wrapper points DIB_IMAGE_CACHE at ``.sonic-build/cache``),
+reusing the cache on subsequent builds. Any release branch (e.g.
+``202611``) or ``master`` works; ``make sonic_clean`` removes the
+cache together with the build workdir. The resolved version (e.g.
+``202611-1291244``) is recorded in the built image as
+``/var/lib/sonic/sonic-version.txt``.
+
+Alternatively fetch the images manually and pass them through
+DIB_SONIC_IMAGE and DIB_SONIC_MGMT_FRAMEWORK_IMAGE. The unauthenticated
+SONiC artifacts API serves the latest successful build of a branch::
+
+  curl -L -o docker-sonic-vs.gz \
+    "https://sonic-build.azurewebsites.net/api/sonic/artifacts?branchName=master&platform=vs&target=target/docker-sonic-vs.gz"
+  curl -L -o docker-sonic-mgmt-framework.gz \
+    "https://sonic-build.azurewebsites.net/api/sonic/artifacts?branchName=master&platform=vs&target=target/docker-sonic-mgmt-framework.gz"
+
+Since the API always returns the latest build of the branch, download
+both files together; alternatively lock to one immutable build through
+the SONiC build UI
+(https://sonic-build.azurewebsites.net/ui/sonic/pipelines, pipeline
+"Azure.sonic-buildimage.official.vs"): open a succeeded build's
+"sonic-buildimage.vs" artifact and take both ``target/`` files from
+that build.
+
+The builds mirrored at https://sonic.software work too: take the
+docker-sonic-vs.gz download URL of the build and change the subpath
+parameter (``subpath=/target/docker-sonic-mgmt-framework.gz``).
+
+Verify both downloads are gzip archives and not HTML error pages
+before building::
+
+  file docker-sonic-vs.gz docker-sonic-mgmt-framework.gz
 
 Overview
 ========
@@ -26,6 +93,8 @@ The image includes:
 - Default minimal configuration for management access
 - Support for config_db.json configuration format
 - Uses S6000 default hardware configuration (40G ports, 4 lanes per port)
+- Management framework sidecar container (sonic-mgmt.service) serving
+  RESTCONF on the switch management interface
 
 Configuration
 =============
@@ -145,6 +214,67 @@ Or from the host using machinectl::
 The admin user has full sudo access (password: "password") and can run all SONiC CLI
 commands (show, config) and FRR commands (vtysh).
 
+Management Framework Sidecar (RESTCONF)
+=======================================
+
+The SONiC management framework provides the RESTCONF server
+(``rest_server``, RESTCONF root ``/restconf``, HTTPS on port 443). It
+is not part of the docker-sonic-vs image, so the element installs it
+as a second systemd-nspawn container that shares the SONiC persistent
+network namespace::
+
+  +-------------------------------------------------------------+
+  | switch host (CentOS 10 Stream)                              |
+  |                                                             |
+  |  sonic.service                sonic-mgmt.service            |
+  |  +---------------------+      +--------------------------+  |
+  |  | nspawn: sonic       |      | nspawn: sonic-mgmt       |  |
+  |  |  supervisord:       |      |  supervisord:            |  |
+  |  |   redis, sshd, ...  |      |   rest-server (RESTCONF) |  |
+  |  +---------------------+      +--------------------------+  |
+  |         |                            |                      |
+  |         +--- /var/run/netns/sonic-ns +                      |
+  |        127.0.0.1:6379 redis / :22 sshd / :443 RESTCONF      |
+  +-------------------------------------------------------------+
+
+The sidecar is wired to the SONiC container through:
+
+- **Network namespace**: the container joins sonic-ns
+  (--network-namespace-path), so the RESTCONF server listens on the
+  switch management interface and reaches the SONiC redis and sshd
+  over TCP loopback.
+- **/etc/sonic**: bind-mounted from /var/lib/sonic, the same
+  directory sonic.service mounts into the SONiC container.
+- **database_config.json**: /var/lib/sonic-mgmt/database_config.json
+  is generated at image build time from the SONiC rootfs copy with
+  the redis ``unix_socket_path`` entries removed, and mounted over
+  /run/redis/sonic-db/database_config.json. Both translib (the REST
+  server) and sonic-cfggen read this canonical path; without the
+  socket paths they connect to redis over TCP loopback through the
+  shared namespace.
+- **Authentication**: with the default ``client_auth=user`` the REST
+  server authenticates basic-auth credentials with an SSH login to
+  127.0.0.1:22, which lands on the SONiC sshd through the shared
+  namespace. Write authorization resolves the "admin" user and group
+  in the sidecar's /etc/passwd and /etc/group; the sidecar rootfs
+  therefore pre-creates the admin user (UID/GID 1000) with the same
+  Containerfile technique used for the SONiC rootfs.
+
+Both images (docker-sonic-vs.gz and docker-sonic-mgmt-framework.gz)
+are consumed entirely at image build time on the build host; no
+container runtime is installed in the switch host image.
+
+Verify the RESTCONF server from the switch host or the lab
+controller::
+
+  # Sidecar state on the switch host
+  systemctl status sonic-mgmt.service
+  machinectl shell sonic-mgmt
+  supervisorctl status
+
+  # RESTCONF root discovery (self-signed certificate)
+  curl -sk -u admin:password https://<switch-ip>/.well-known/host-meta
+
 Custom Rootfs Build
 ===================
 
@@ -170,6 +300,14 @@ To customize the rootfs, edit the Containerfile in the
 images/dib/elements/hotstack-sonic-vs/extra-data.d/ directory and rebuild
 the disk image.
 
+The management framework rootfs is prepared the same way: the
+docker-sonic-mgmt-framework.gz archive is loaded on the build host,
+customized with Containerfile-mgmt (adds the admin user, UID/GID
+1000), and the extracted rootfs is installed to
+/var/lib/machines/sonic-mgmt by
+extra-data.d/12-build-mgmt-framework-rootfs and
+install.d/51-import-mgmt-framework.
+
 Startup Sequence
 ================
 
@@ -185,6 +323,22 @@ Startup Sequence
    - Container boots and joins the persistent namespace
    - SONiC's start.sh runs and initializes services
    - All interfaces are already present (no race conditions)
+   - BGPD_GRACEFUL_RESTART_ARG is passed with --setenv: SONiC's rendered
+     frr supervisord configuration references it through
+     %(ENV_BGPD_GRACEFUL_RESTART_ARG)s in the bgpd command. Docker
+     images provide the variable via ENV; under systemd-nspawn it must
+     be set explicitly or supervisord refuses to start. Future SONiC
+     versions referencing more ENV_ names need matching --setenv
+     entries in sonic.service (the supervisord parse error lists the
+     available names).
+
+3. **sonic-mgmt.service** (After/Wants sonic.service):
+   - ExecStartPre waits for redis to answer PING over TCP loopback
+     in sonic-ns (/usr/local/bin/wait-for-sonic-db)
+   - Runs: systemd-nspawn with --network-namespace-path=/var/run/netns/sonic-ns
+   - Container joins the same namespace as SONiC
+   - supervisord starts rsyslogd, start.sh and rest-server.sh
+   - The RESTCONF server listens on :443 with a self-signed certificate
 
 Troubleshooting
 ===============
@@ -226,3 +380,20 @@ Inside container, verify SONiC::
   # Access SONiC CLI
   show interfaces status
   show ip ospf neighbor
+
+Troubleshoot the management framework sidecar::
+
+  # Check the sidecar unit on the switch host
+  systemctl status sonic-mgmt.service
+  journalctl -u sonic-mgmt.service -f
+
+  # Interactive shell in the sidecar container
+  machinectl shell sonic-mgmt
+
+  # Check the RESTCONF server inside the sidecar; its logs are
+  # written by the container's rsyslogd
+  machinectl shell sonic-mgmt /usr/bin/supervisorctl status
+  machinectl shell sonic-mgmt /usr/bin/tail /var/log/syslog
+
+  # Verify the generated database config points redis at TCP loopback
+  grep -A2 '"redis"' /var/lib/sonic-mgmt/database_config.json

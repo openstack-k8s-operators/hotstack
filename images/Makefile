@@ -31,6 +31,8 @@ SONIC_IMAGE_FORMAT           ?= qcow2
 SONIC_DIB_VENV               ?= $(HOME)/sonic-dib-venv
 SONIC_DIB_WORKDIR            ?= $(CURDIR)/.sonic-build
 SONIC_DOCKER_IMAGE           ?=
+SONIC_MGMT_FRAMEWORK_IMAGE   ?=
+SONIC_BRANCH                 ?=
 NXOS_IMAGE_NAME              ?= nxos-switch-host.qcow2
 NXOS_IMAGE_FORMAT            ?= qcow2
 NXOS_DIB_VENV                ?= $(HOME)/nxos-dib-venv
@@ -279,14 +281,29 @@ ceos_clean:
 sonic: sonic_verify_image sonic_dib_setup sonic_dib_build sonic_convert
 
 sonic_verify_image:
-	@if [ -z "$(SONIC_DOCKER_IMAGE)" ]; then \
-		echo "ERROR: SONIC_DOCKER_IMAGE is not set."; \
-		echo "Please provide the path to the SONiC docker image file:"; \
-		echo "  make sonic SONIC_DOCKER_IMAGE=/path/to/docker-sonic-vs.gz"; \
+	@if [ -n "$(SONIC_BRANCH)" ]; then \
+		if [ -n "$(SONIC_DOCKER_IMAGE)" ] || [ -n "$(SONIC_MGMT_FRAMEWORK_IMAGE)" ]; then \
+			echo "ERROR: SONIC_BRANCH and explicit image paths are mutually exclusive."; \
+			echo "ERROR: Use either:"; \
+			echo "  make sonic SONIC_BRANCH=<branch>"; \
+			echo "ERROR: or:"; \
+			echo "  make sonic SONIC_DOCKER_IMAGE=<path> SONIC_MGMT_FRAMEWORK_IMAGE=<path>"; \
+			exit 1; \
+		fi; \
+		echo "Fetching SONiC images for branch $(SONIC_BRANCH) during the build"; \
+	elif [ -z "$(SONIC_DOCKER_IMAGE)" ] || [ -z "$(SONIC_MGMT_FRAMEWORK_IMAGE)" ]; then \
+		echo "ERROR: Provide either a SONiC branch:"; \
+		echo "  make sonic SONIC_BRANCH=202611"; \
+		echo "ERROR: or both SONiC docker image file paths (same SONiC build):"; \
+		echo "  make sonic SONIC_DOCKER_IMAGE=/path/docker-sonic-vs.gz \\"; \
+		echo "       SONIC_MGMT_FRAMEWORK_IMAGE=/path/docker-sonic-mgmt-framework.gz"; \
 		exit 1; \
+	else \
+		test -f $(SONIC_DOCKER_IMAGE) || (echo "ERROR: SONiC image not found: $(SONIC_DOCKER_IMAGE)" && exit 1); \
+		test -f $(SONIC_MGMT_FRAMEWORK_IMAGE) || (echo "ERROR: SONiC management framework image not found: $(SONIC_MGMT_FRAMEWORK_IMAGE)" && exit 1); \
+		echo "Using SONiC image: $(SONIC_DOCKER_IMAGE)"; \
+		echo "Using SONiC management framework image: $(SONIC_MGMT_FRAMEWORK_IMAGE)"; \
 	fi
-	@test -f $(SONIC_DOCKER_IMAGE) || (echo "ERROR: SONiC image not found: $(SONIC_DOCKER_IMAGE)" && exit 1)
-	@echo "Using SONiC image: $(SONIC_DOCKER_IMAGE)"
 
 sonic_dib_setup:
 	@if [ ! -d "$(SONIC_DIB_VENV)" ]; then \
@@ -299,7 +316,7 @@ sonic_dib_setup:
 		echo "Virtual environment already exists at $(SONIC_DIB_VENV)"; \
 	fi
 
-sonic_dib_build: sonic_dib_setup
+sonic_dib_build: sonic_verify_image sonic_dib_setup
 	@echo "Building SONiC image using diskimage-builder..."
 	@mkdir -p $(SONIC_DIB_WORKDIR)/cache
 	@. $(SONIC_DIB_VENV)/bin/activate && \
@@ -308,6 +325,8 @@ sonic_dib_build: sonic_dib_setup
 		DIB_IMAGE_CACHE=$(SONIC_DIB_WORKDIR)/cache \
 		DIB_DEBUG_TRACE=1 \
 		DIB_SONIC_IMAGE=$(SONIC_DOCKER_IMAGE) \
+		DIB_SONIC_MGMT_FRAMEWORK_IMAGE=$(SONIC_MGMT_FRAMEWORK_IMAGE) \
+		DIB_SONIC_BRANCH=$(SONIC_BRANCH) \
 		diskimage-builder dib/sonic-vs-image.yaml
 	@echo "SONiC image built successfully: $(SONIC_IMAGE_NAME)"
 

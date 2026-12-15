@@ -1,0 +1,59 @@
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+[Unit]
+Description=SONiC Management Framework Container (RESTCONF)
+# Wants (not Requires/PartOf): the RESTCONF server reconnects to redis
+# and re-authenticates against the SONiC sshd per request, so it does
+# not need to follow SONiC restarts. Coupling the units would flap the
+# sidecar (killing a possibly in-flight ExecStartPre wait) every time
+# SONiC restarts, e.g. during a crash loop.
+Wants=sonic.service
+After=sonic.service
+ConditionPathExists=/var/lib/machines/sonic-mgmt
+
+[Service]
+Type=exec
+# The ExecStartPre wait gives SONiC up to 300s to bring redis up on
+# first boot; keep systemd's own timeout above it so a legitimately
+# waiting unit is not killed by the 90s default.
+TimeoutStartSec=360s
+# Wait for the SONiC redis to be reachable over TCP loopback in the
+# shared sonic-ns network namespace before starting the container.
+ExecStartPre=/usr/local/bin/wait-for-sonic-db
+# The management framework runs as a second systemd-nspawn container
+# sharing the SONiC persistent network namespace, so its RESTCONF
+# server listens on the switch management interface, reaches the SONiC
+# redis over TCP loopback and authenticates users against the SONiC
+# sshd on 127.0.0.1:22.
+# /var/lib/sonic is the same directory sonic.service bind-mounts into
+# the SONiC container as /etc/sonic. The generated database config
+# (with the redis unix socket paths removed) is mounted over the
+# canonical path both translib and sonic-cfggen read.
+ExecStart=/usr/bin/systemd-nspawn \
+    --quiet \
+    --keep-unit \
+    --network-namespace-path=/var/run/netns/sonic-ns \
+    --directory=/var/lib/machines/sonic-mgmt \
+    --machine=sonic-mgmt \
+    --bind-ro=/var/lib/sonic:/etc/sonic \
+    --bind-ro=/var/lib/sonic-mgmt/database_config.json:/run/redis/sonic-db/database_config.json \
+    /usr/local/bin/supervisord
+KillMode=mixed
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

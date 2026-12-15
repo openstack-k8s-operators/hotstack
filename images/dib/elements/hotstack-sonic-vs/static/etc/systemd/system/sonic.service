@@ -25,6 +25,12 @@ Type=exec
 EnvironmentFile=-/etc/hotstack-sonic/config
 Environment=SWITCH_HOSTNAME=sonic
 ExecStartPre=/usr/local/bin/setup-sonic
+# SONiC's rendered frr supervisord configuration references
+# %(ENV_BGPD_GRACEFUL_RESTART_ARG)s in the bgpd command. Docker images
+# provide the variable through ENV, under systemd-nspawn it must be set
+# explicitly or supervisord refuses to start. Future SONiC versions
+# referencing more ENV_ names need matching --setenv entries here (the
+# supervisord parse error lists the available names).
 ExecStart=/usr/bin/systemd-nspawn \
     --quiet \
     --keep-unit \
@@ -35,6 +41,7 @@ ExecStart=/usr/bin/systemd-nspawn \
     --hostname=${SWITCH_HOSTNAME} \
     --setenv=PLATFORM=x86_64-kvm_x86_64-r0 \
     --setenv=HWSKU=Force10-S6000 \
+    --setenv=BGPD_GRACEFUL_RESTART_ARG= \
     --capability=CAP_NET_BIND_SERVICE,CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_ADMIN \
     --bind=/var/lib/sonic:/etc/sonic \
     --bind=/var/lib/sonic/bgpd.conf:/etc/frr/bgpd.conf \

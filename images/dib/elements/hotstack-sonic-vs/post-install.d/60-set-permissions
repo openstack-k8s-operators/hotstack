@@ -23,4 +23,7 @@ fi
 # Ensure setup-sonic script is executable
 chmod +x /usr/local/bin/setup-sonic
 
-echo "INFO: Set executable permission for setup-sonic script"
+# Ensure wait-for-sonic-db script is executable
+chmod +x /usr/local/bin/wait-for-sonic-db
+
+echo "INFO: Set executable permission for setup-sonic and wait-for-sonic-db scripts"

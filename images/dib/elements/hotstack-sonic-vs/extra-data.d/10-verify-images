@@ -20,10 +20,33 @@ if [ "${DIB_DEBUG_TRACE:-0}" -gt 0 ]; then
     set -x
 fi
 
+if [ -n "${DIB_SONIC_BRANCH:-}" ]; then
+    # Branch mode: the images were downloaded by
+    # 09-download-sonic-images and handed over through
+    # sonic-download.env.
+    if [ ! -f "${TMP_HOOKS_PATH}/sonic-download.env" ]; then
+        echo "ERROR: ${TMP_HOOKS_PATH}/sonic-download.env not found"
+        echo "ERROR: This should have been created by extra-data.d/09-download-sonic-images"
+        exit 1
+    fi
+    # shellcheck disable=SC1091
+    . "${TMP_HOOKS_PATH}/sonic-download.env"
+    for image in "${SONIC_DOWNLOAD_VS}" "${SONIC_DOWNLOAD_MGMT}"; do
+        if [ ! -f "${image}" ]; then
+            echo "ERROR: Downloaded SONiC image not found: ${image}"
+            exit 1
+        fi
+    done
+    echo "INFO: SONiC images for branch ${DIB_SONIC_BRANCH} verified (version: ${SONIC_DOWNLOAD_VERSION})"
+    exit 0
+fi
+
 if [ -z "${DIB_SONIC_IMAGE:-}" ]; then
     echo "ERROR: DIB_SONIC_IMAGE environment variable is not set"
     echo "ERROR: Please provide the path to the SONiC docker image file"
     echo "ERROR: Example: DIB_SONIC_IMAGE=/path/to/docker-sonic-vs.gz"
+    echo "ERROR: Alternatively set DIB_SONIC_BRANCH to download both images from"
+    echo "ERROR: the latest successful build of a SONiC branch"
     exit 1
 fi
 
@@ -33,3 +56,19 @@ if [ ! -f "${DIB_SONIC_IMAGE}" ]; then
 fi
 
 echo "INFO: SONiC image verified: ${DIB_SONIC_IMAGE}"
+
+if [ -z "${DIB_SONIC_MGMT_FRAMEWORK_IMAGE:-}" ]; then
+    echo "ERROR: DIB_SONIC_MGMT_FRAMEWORK_IMAGE environment variable is not set"
+    echo "ERROR: Please provide the path to the SONiC management framework docker image file"
+    echo "ERROR: Example: DIB_SONIC_MGMT_FRAMEWORK_IMAGE=/path/to/docker-sonic-mgmt-framework.gz"
+    echo "ERROR: Alternatively set DIB_SONIC_BRANCH to download both images from"
+    echo "ERROR: the latest successful build of a SONiC branch"
+    exit 1
+fi
+
+if [ ! -f "${DIB_SONIC_MGMT_FRAMEWORK_IMAGE}" ]; then
+    echo "ERROR: SONiC management framework image file not found: ${DIB_SONIC_MGMT_FRAMEWORK_IMAGE}"
+    exit 1
+fi
+
+echo "INFO: SONiC management framework image verified: ${DIB_SONIC_MGMT_FRAMEWORK_IMAGE}"
