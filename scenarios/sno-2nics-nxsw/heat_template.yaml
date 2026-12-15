@@ -835,7 +835,7 @@ outputs:
       ironic1: {get_resource: ironic1}
 
   ironic_boot_interface:
-    description: Ironic boot interface configured for the redfish nodes
+    description: Ironic boot interface configured for the RedFish nodes
     value: redfish-virtual-media
 
   sushy_tools_vmedia_type:
