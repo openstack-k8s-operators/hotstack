@@ -115,3 +115,21 @@ stages:
 
       echo "All nodes successfully reached manageable state"
       openstack --os-cloud devstack-admin baremetal node list
+
+  - name: Power off nodes
+    documentation: >-
+      Powers off all baremetal nodes after they reach the manageable state.
+      The nodes are running instances when the lab is deployed, and powering
+      them off leaves the lab in a known state so that manual testing can
+      start from powered-off nodes.
+    shell: |
+      set -xe -o pipefail
+
+      # Get list of node UUIDs
+      node_uuids=$(openstack --os-cloud devstack-admin baremetal node list -f value -c UUID)
+
+      # Power off each node
+      for uuid in $node_uuids; do
+        echo "Powering off node: $uuid"
+        openstack --os-cloud devstack-admin baremetal node power off $uuid
+      done
