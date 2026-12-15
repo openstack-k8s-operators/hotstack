@@ -62,14 +62,23 @@ parameters:
     type: json
     default:
       image: CentOS-Stream-GenericCloud-9
+      # Unused with rescue-based vmedia; part of the common parameter
+      # set, see the NOTE at cdrom_disk_bus.
       cd_image: sushy-tools-blank-image
       flavor: hotstack.medium
   ironic_params:
     type: json
     default:
       image: CentOS-Stream-GenericCloud-9
+      # Unused with rescue-based vmedia; part of the common parameter
+      # set, see the NOTE at cdrom_disk_bus.
       cd_image: sushy-tools-blank-image
       flavor: hotstack.medium
+  # NOTE: Unused in this template, but generic callers (e.g. the
+  # base-hotstack-vexxhost zuul job hotstack_overrides) pass a common
+  # parameter set to every scenario, and heat fails stack create on
+  # undefined parameters. Every parameter that may be passed MUST be
+  # declared, even when unused.
   cdrom_disk_bus:
     type: string
     description: >
