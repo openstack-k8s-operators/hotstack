@@ -1,5 +1,5 @@
 #!/bin/env python3
-# md5sum="ecb6b3fe4fcb947a69cd567bcc2c238e"
+# md5sum="b5ac0563f20d492c62f5310bd06fa515"
 
 # If any changes are made to this script, please run the below command
 # in bash shell to update the above md5sum. This is used for integrity check.
@@ -166,7 +166,7 @@ class POAPHandler:
             self._log(msg)
 
         # Destination config
-        self.cleanup_file_from_option("dest_cfg")
+        self.cleanup_file_from_option("dest_path")
 
         # Log file will be closed by context manager
         exit(1)

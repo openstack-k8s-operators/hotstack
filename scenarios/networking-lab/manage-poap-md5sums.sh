@@ -1,5 +1,5 @@
 #!/bin/bash
-# Script to manage POAP md5sums for all *-poap.py files in networking-lab scenarios
+# Script to manage POAP md5sums for all *poap.py files in networking-lab scenarios
 # This script: removes md5sum -> restores md5sum for each POAP file
 
 set -e
@@ -7,11 +7,11 @@ set -e
 # Find the script directory
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Find all *-poap.py files recursively in networking-lab directory
-mapfile -t POAP_FILES < <(find "$SCRIPT_DIR" -name "*-poap.py" -type f | sort)
+# Find all *poap.py files recursively in networking-lab directory
+mapfile -t POAP_FILES < <(find "$SCRIPT_DIR" -name "*poap.py" -type f | sort)
 
 if [ ${#POAP_FILES[@]} -eq 0 ]; then
-    echo "No *-poap.py files found in $SCRIPT_DIR"
+    echo "No *poap.py files found in $SCRIPT_DIR"
     exit 0
 fi
 
