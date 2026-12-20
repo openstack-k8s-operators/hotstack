@@ -81,3 +81,36 @@ stages:
         echo "Powering off node: $uuid"
         openstack --os-cloud devstack-admin baremetal node power off $uuid
       done
+
+  - name: Sync trunk plug test scripts to controller
+    documentation: >-
+      Copies the scripts directory from the scenario directory to the
+      controller, where the following stages run the NGS trunk plugging
+      test with the client tools virtualenv interpreter. The copy is
+      also convenient for manual runs of the test on the controller.
+    sync_files:
+      src: scripts/
+      dest: /home/zuul/scripts
+
+  - name: Run NGS trunk plug test
+    documentation: >-
+      Exercises NGS trunk plugging against the devstack CEOS lab. The
+      test creates a trunk parent port, binds it to exercise the plug
+      path, then adds and removes subports to exercise the trunk driver
+      flows, verifying the switched-vlan configuration on the switch
+      over NETCONF after every step. It authenticates as the ironic
+      service account and ignores OS_* environment variables. Any
+      failed check fails the automation.
+    shell: |
+      set -xe -o pipefail
+      /opt/hot-venv/bin/python3 /home/zuul/scripts/test_trunk_plug.py
+
+  - name: Clean up trunk plug test resources
+    documentation: >-
+      Removes the trunk and ports the trunk plug test leaves behind,
+      and unplugs the parent port on the switch. Stages stop at the
+      first failure, so this cleanup only runs when the test passed;
+      on failure the resources are kept for debugging.
+    shell: |
+      set -xe -o pipefail
+      /opt/hot-venv/bin/python3 /home/zuul/scripts/test_trunk_plug.py --cleanup

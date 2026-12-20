@@ -26,6 +26,11 @@ wait_for_hosts: []
 
 controller_install_openstack_client: false
 
+# Install NETCONF clients (ncclient and netconf-console2) in the
+# client tools virtualenv, used by scenario test scripts that talk
+# NETCONF to lab switches. Requires controller_install_openstack_client.
+controller_install_netconf_client: false
+
 # Hotstack git server for GitOps deployments
 hotstack_git_server_enabled: false
 

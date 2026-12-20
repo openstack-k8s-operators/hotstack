@@ -30,6 +30,8 @@ storage accessible from any OpenShift node.
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `nfs_server_enabled` | `true` | Enable NFS server configuration |
+| `controller_install_openstack_client` | `false` | Install the client tools virtualenv at `/opt/hot-venv` with the OpenStack SDK and the openstack, ironic and heat CLIs, and an `openstack` wrapper in `/usr/local/bin` |
+| `controller_install_netconf_client` | `false` | Also install the NETCONF clients (ncclient, netconf-console2) in the virtualenv and a `netconf-console` wrapper in `/usr/local/bin`. Requires `controller_install_openstack_client` |
 | `nova_console_recorder_nfs_server` | `controller-0.openstack.lab` | NFS server hostname |
 | `nova_console_recorder_nfs_path` | `/export/nova-console-recordings` | NFS export path for console recordings |
 | `sushy_emulator_state_nfs_path` | `/export/sushy-emulator-state` | NFS export path for sushy-emulator state |
