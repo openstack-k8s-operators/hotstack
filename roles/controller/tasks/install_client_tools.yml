@@ -1,0 +1,71 @@
+---
+# Copyright Red Hat, Inc.
+# All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+- name: Create virtualenv for client tools
+  become: true
+  ansible.builtin.command:
+    cmd: python3 -m venv /opt/hot-venv
+    creates: /opt/hot-venv
+
+- name: Install OpenStack clients
+  block:
+    - name: Install openstacksdk and OpenStack CLI clients in the virtualenv
+      become: true
+      ansible.builtin.pip:
+        name:
+          - openstacksdk
+          - python-openstackclient
+          - python-ironicclient
+          - python-heatclient
+        virtualenv: /opt/hot-venv
+        virtualenv_command: python3 -m venv
+
+    - name: Create openstack wrapper script in /usr/local/bin
+      become: true
+      ansible.builtin.copy:
+        content: |
+          #!/bin/bash
+          exec /opt/hot-venv/bin/openstack "$@"
+        dest: /usr/local/bin/openstack
+        mode: '0755'
+        owner: root
+        group: root
+
+- name: Install NETCONF clients
+  when: controller_install_netconf_client | bool
+  block:
+    - name: Install ncclient and netconf-console2 in the virtualenv
+      become: true
+      ansible.builtin.pip:
+        name:
+          - ncclient
+          - netconf-console2
+          # netconf-console2 imports six but does not declare the
+          # dependency, and ncclient no longer provides it either.
+          - six
+        virtualenv: /opt/hot-venv
+        virtualenv_command: python3 -m venv
+
+    - name: Create netconf-console wrapper script in /usr/local/bin
+      become: true
+      ansible.builtin.copy:
+        content: |
+          #!/bin/bash
+          exec /opt/hot-venv/bin/netconf-console "$@"
+        dest: /usr/local/bin/netconf-console
+        mode: '0755'
+        owner: root
+        group: root

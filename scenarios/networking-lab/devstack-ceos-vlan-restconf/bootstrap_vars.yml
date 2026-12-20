@@ -44,3 +44,4 @@ stack_parameters:
 
 # Controller role configuration
 controller_install_openstack_client: true
+controller_install_netconf_client: true

@@ -202,9 +202,9 @@
             | ansible.builtin.path_join
           }}
 
-    - name: Install OpenStack client
+    - name: Install client tools
       when: controller_install_openstack_client | bool
-      ansible.builtin.include_tasks: install_openstack_client.yml
+      ansible.builtin.include_tasks: install_client_tools.yml
 
     - name: Setup Hotstack git server
       when: hotstack_git_server_enabled | bool
